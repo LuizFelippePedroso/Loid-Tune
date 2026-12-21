@@ -25,5 +25,26 @@ int main() {
                         sr, hz, e.outputHz(), want, rms, peak, ok ? "OK" : "FALHOU");
             failures += !ok;
         }
+    // voz "real": vibrato de +-30 cents + ruido, com silencio antes. Nao pode deslizar nem pular oitava.
+    for (double sr : { 44100.0, 48000.0 }) {
+        loid::Engine e; e.prepare(sr); e.p.scale = 1; e.p.speed = 10; e.p.humanize = 0;
+        unsigned seed = 1; double ph = 0, worst = 0, atOnset = 0; bool seen = false;
+        const double want = 196.0;                       // G3, na escala de C maior
+        for (int i = 0; i < (int)(sr * 1.2); ++i) {
+            double x = 0;
+            if (i > sr * 0.4) {
+                const double f = 200.0 * std::pow(2.0, 0.3 / 12 * std::sin(2 * loid::kPi * 5.5 * i / sr));
+                ph += 2 * loid::kPi * f / sr;
+                for (int h = 1; h <= 12; ++h) x += std::sin(h * ph) / h;
+                seed = seed * 1664525u + 1013904223u; x += 0.05 * ((seed >> 8) / 8388608.0 - 1);
+            }
+            e.process((float)(0.2 * x));
+            if (e.detectedHz() > 0 && !seen) { seen = true; atOnset = e.outputHz(); }
+            if (i > sr * 0.7) worst = std::max(worst, std::abs(std::log2(e.outputHz() / want)) * 1200);
+        }
+        const bool ok = seen && std::abs(atOnset - want) < want * 0.012 && worst < 15;
+        std::printf("voz real sr=%.0f: no inicio=%.2f Hz, pior desvio=%.1f cents %s\n", sr, atOnset, worst, ok ? "OK" : "FALHOU");
+        failures += !ok;
+    }
     return failures;
 }
