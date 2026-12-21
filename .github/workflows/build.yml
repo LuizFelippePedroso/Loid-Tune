@@ -1,0 +1,14 @@
+name: Compilar Loid-Tune
+on: [push, workflow_dispatch]
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build
+      - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Loid-Tune-VST3-Windows
+          path: build/LoidTune_artefacts/Release/VST3/
