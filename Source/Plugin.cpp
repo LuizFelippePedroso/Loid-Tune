@@ -7,29 +7,29 @@ namespace {
 struct Preset { const char* name; float transpose, speed, formant, synth, timbre, bright, humanize, consonant, vibrato; };
 const Preset presets[] = {
     // CLASSIC
-    { "Classic Vocaloid",   0, 15,  1,  85,   0, 35,  0,  50,  0 },
-    { "Anime Idol",         0, 15,  3,  80,   0, 70,  5,  65, 30 },
-    { "Digital Diva",       0,  8,  4,  95,  10, 65,  0,  60, 20 },
-    { "Synthetic Boy",      0, 12, -1,  85,  10, 45,  0,  55, 10 },
-    { "Androgynoid",        0, 10,  1,  95,  30, 45,  0,  45,  0 },
+    { "Classic Vocaloid",   0, 15,  1,  85,   0,  35,  0,  50,  0 },
+    { "Anime Idol",         0, 15,  4,  80, -30,  75,  5,  65, 35 },
+    { "Digital Diva",       0,  8,  6, 100,  15,  65,  0,  60, 20 },
+    { "Synthetic Boy",      0, 12, -3,  90,  30,  40,  0,  55, 10 },
+    { "Androgynoid",        0, 10,  2, 100,  65,  30,  0,  45,  0 },
     // MODERN
-    { "Crystal Voice",      0, 12,  2,  80, -10, 90,  0,  70, 15 },
-    { "Soft Vocaloid",      0, 40,  2,  60, -20, 10, 20,  30, 25 },
-    { "Hyper Vocaloid",     0,  0,  5, 100,  30, 80,  0,  60,  0 },
-    { "Future Diva",        0,  5,  3,  90,  20, 85,  0,  70, 35 },
-    { "Darkloid",           0, 15, -3,  90,  25, 15,  0,  45, 15 },
+    { "Crystal Voice",      0, 12,  2,  70, -55, 100,  0,  80, 15 },
+    { "Soft Vocaloid",      0, 40,  3,  40, -70,   0, 20,  20, 30 },
+    { "Hyper Vocaloid",     0,  0,  7, 100,  35,  90,  0,  60,  0 },
+    { "Future Diva",        0,  5,  5,  95, -20, 100,  0,  70, 50 },
+    { "Darkloid",           0, 15, -5,  90,  55,   0,  0,  35, 15 },
     // EXPERIMENTAL
-    { "Robot Singer",       0,  0,  0, 100,  60, 40,  0,  40,  0 },
-    { "Vocal Synth",        0,  0,  0, 100,  85, 55,  0,  10,  0 },
-    { "Glitchloid",         0,  0,  6, 100,  80, 75,  0, 100,  0 },
-    { "Retro Synth Vocal",  0,  5, -1, 100, 100, 20,  0,  15,  0 },
-    { "Cyber Diva",         0,  3,  4, 100,  15, 95,  0,  80, 40 },
+    { "Robot Singer",       0,  0,  0, 100,  75,  40,  0,  40,  0 },
+    { "Vocal Synth",        0,  0,  1, 100, 100,  60,  0,   0,  0 },
+    { "Glitchloid",         0,  0,  9, 100, 100,  85,  0, 100,  0 },
+    { "Retro Synth Vocal",  0,  5, -2, 100, 100,   0,  0,   0,  0 },
+    { "Cyber Diva",         0,  3,  3, 100,  45, 100,  0,  85, 45 },
     // MALE
-    { "Vocaloid Tenor",     0, 15,  0,  85,   0, 60,  5,  55, 20 },
-    { "Vocaloid Baritone",  0, 18, -2,  85,   0, 35,  5,  50, 15 },
-    { "Vocaloid Bass",      0, 22, -4,  85,   0, 20,  5,  45, 10 },
-    { "Male Idol",          0, 15,  1,  75,   0, 55, 10,  60, 25 },
-    { "Digital Prince",     0, 30, -1,  70, -10, 30, 20,  40, 35 },
+    { "Vocaloid Tenor",     0, 15, -1,  80,   0,  65,  5,  55, 20 },
+    { "Vocaloid Baritone",  0, 18, -4,  80,  15,  30,  5,  50, 15 },
+    { "Vocaloid Bass",      0, 22, -7,  80,   0,  10,  5,  45, 10 },
+    { "Male Idol",          0, 15, -2,  65, -40,  55, 10,  60, 30 },
+    { "Digital Prince",     0, 30, -2,  55, -35,  15, 20,  40, 40 },
 };
 const char* presetIds[] = { "transpose", "speed", "formant", "synth", "timbre", "bright", "humanize", "consonant", "vibrato" };
 
@@ -384,8 +384,10 @@ private:
     }
 
     void timerCallback() override {
-        if (presetBox.getSelectedId() != proc.getCurrentProgram() + 1 && !presetBox.isPopupActive())
-            presetBox.setSelectedId(proc.getCurrentProgram() + 1, juce::dontSendNotification);
+        if (shownProgram != proc.getCurrentProgram()) {                // troca feita pelas setas do FL
+            shownProgram = proc.getCurrentProgram();
+            presetBox.setSelectedId(shownProgram + 1, juce::dontSendNotification);
+        }
         const float d = proc.detHz.load(), n = proc.noteNow.load();
         voiced = d > 0 && n > 0;
         if (voiced) {
@@ -552,6 +554,7 @@ private:
     std::vector<Key> keys;
     juce::Image background;
     bool voiced = false;
+    int shownProgram = -1;
     float det = 60, tgt = 60, cents = 0, phase = 0, lvlOut = 0;
 };
 

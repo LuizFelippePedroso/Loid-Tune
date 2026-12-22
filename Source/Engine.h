@@ -75,7 +75,7 @@ public:
         for (int h = 0; h < kMaxH; ++h) phaseOff[h] = 0.0f;
         vg = (float)(1.0 - std::exp(-1.0 / (0.006 * sr)));
         ag = (float)(1.0 - std::exp(-1.0 / (0.0025 * sr)));
-        lpk = (float)(1.0 - std::exp(-2 * kPi * 2500.0 / sr));
+        lpk = (float)(1.0 - std::exp(-2 * kPi * 3500.0 / sr));
         reset();
     }
     void reset() {
@@ -99,7 +99,7 @@ public:
         voiceGain += ((voiced ? vs : 0.0f) - voiceGain) * vg;
         vibAmt = voiced ? std::min(1.0f, vibAmt + (float)(1.0 / (0.3 * sr))) : 0.0f;
         vibPhase += 2 * kPi * 5.5 / sr; if (vibPhase > 2 * kPi) vibPhase -= 2 * kPi;
-        const double hz = p.vibrato > 0 ? outHz * std::exp2(p.vibrato * 0.3 * vibAmt * std::sin(vibPhase) / 12.0) : outHz;
+        const double hz = p.vibrato > 0 ? outHz * std::exp2(p.vibrato * 0.5 * vibAmt * std::sin(vibPhase) / 12.0) : outHz;
         theta += 2 * kPi * hz / sr; if (theta > 2 * kPi) theta -= 2 * kPi;
 
         float synth = 0;
@@ -184,7 +184,7 @@ private:
             if (std::abs(12 * std::log2(raw / f0)) > 3.5f) { if (++pending < 8) raw = f0; else { pending = 0; jumped = true; } }
             else pending = 0;
         } else pending = 0;
-        if (raw > 0) { voiced = true; hold = 8; vs = 1.0f - 0.9f * std::clamp((lastD - 0.1f) / 0.3f, 0.0f, 1.0f); }
+        if (raw > 0) { voiced = true; hold = 8; vs = 1.0f - (0.9f - 0.6f * p.synth) * std::clamp((lastD - 0.1f) / 0.3f, 0.0f, 1.0f); }
         else if (hold > 0 && was) { --hold; return; }        // aguenta falhas curtas de deteccao
         else { voiced = false; f0 = 0; note = -1; histN = 0; return; }
 
@@ -212,7 +212,7 @@ private:
         outHz = 440.0 * std::pow(2.0, (midi + corr - 69) / 12.0);
 
         // vogais: envelope suave. "Synthetic" = mais suave e uniforme.
-        computeEnvelope(std::clamp((float)(sr / f0) * 0.6f * (1.0f - 0.2f * p.synth), 16.0f, 120.0f));
+        computeEnvelope(std::clamp((float)(sr / f0) * 0.6f * (1.0f - 0.35f * p.synth), 16.0f, 120.0f));
         float pw = 0;
         for (int i = N / 2 - N / 6; i < N / 2 + N / 6; ++i) pw += frame[i] * frame[i];
         pw /= (N / 3);
@@ -229,13 +229,13 @@ private:
         }
         for (int h = 0; h < used; ++h) {
             const double freq = (h + 1) * outHz;
-            float v = amax * std::pow(a[h] / amax, 1.0f + 0.15f * p.synth);   // vogais mais "desenhadas"
+            float v = amax * std::pow(a[h] / amax, 1.0f + 0.3f * p.synth);   // vogais mais "desenhadas"
             v *= std::pow((float)std::clamp(freq / 800.0, 1.0, 8.0), 0.6f * p.bright);
             v *= (h % 2 == 1) ? 1.0f - 0.7f * std::max(0.0f, p.timbre) : 1.0f + 0.5f * std::min(0.0f, p.timbre);
             a[h] = v; ss += v * v;
         }
         const float scale = ss > 0 ? std::sqrt(2.0f * pw / ss) : 0.0f;      // mantem a energia da voz original
-        const float follow = 1.0f;
+        const float follow = was ? 1.0f - std::sqrt(0.3f + 0.3f * p.synth) : 1.0f;   // vogais estaveis
         for (int h = 0; h < kMaxH; ++h) target[h] += (a[h] * scale - target[h]) * follow;
         if (!was) for (int h = 0; h < kMaxH; ++h) amp[h] = 0;
     }
