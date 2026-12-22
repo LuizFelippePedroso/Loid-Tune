@@ -65,22 +65,24 @@ public:
     void prepare(double sampleRate) {
         sr = sampleRate;
         N = sr > 50000 ? 4096 : 2048;
-        hop = N / 8;
+        hop = N / 16;
         fft.init(N);
         ring.assign(N, 0); frame.assign(N, 0); yin.assign(N, 0); diff.assign(N / 2 + 2, 0);
         re.assign(N, 0); im.assign(N, 0); env.assign(N / 2 + 2, 0); window.resize(N);
         for (int i = 0; i < N; ++i) window[i] = (float)(0.5 - 0.5 * std::cos(2 * kPi * i / N));
+        window2.resize(N / 2);
+        for (int i = 0; i < N / 2; ++i) window2[i] = (float)(0.5 - 0.5 * std::cos(2 * kPi * i / (N / 2)));
         for (int h = 0; h < kMaxH; ++h) phaseOff[h] = 0.0f;
         vg = (float)(1.0 - std::exp(-1.0 / (0.006 * sr)));
-        ag = (float)(1.0 - std::exp(-1.0 / (0.004 * sr)));
-        lpk = (float)(1.0 - std::exp(-2 * kPi * 3500.0 / sr));
+        ag = (float)(1.0 - std::exp(-1.0 / (0.0025 * sr)));
+        lpk = (float)(1.0 - std::exp(-2 * kPi * 2500.0 / sr));
         reset();
     }
     void reset() {
         std::fill(ring.begin(), ring.end(), 0.0f);
         pos = count = pending = hold = 0; theta = vibPhase = 0; vibAmt = 0;
         voiced = false; voiceGain = lp = 0; f0 = 0; outHz = 110; note = heldNote = -1; corr = 0;
-        histN = 0;
+        histN = 0; lastD = 0; vs = 1; noteAge = 0; prevNote = -1;
         for (int h = 0; h < kMaxH; ++h) amp[h] = target[h] = 0;
     }
     int latency() const { return N / 2; }
@@ -94,10 +96,10 @@ public:
         pos = (pos + 1) % N;
         if (++count >= hop) { count = 0; analyse(); }
 
-        voiceGain += ((voiced ? 1.0f : 0.0f) - voiceGain) * vg;
+        voiceGain += ((voiced ? vs : 0.0f) - voiceGain) * vg;
         vibAmt = voiced ? std::min(1.0f, vibAmt + (float)(1.0 / (0.3 * sr))) : 0.0f;
         vibPhase += 2 * kPi * 5.5 / sr; if (vibPhase > 2 * kPi) vibPhase -= 2 * kPi;
-        const double hz = p.vibrato > 0 ? outHz * std::exp2(p.vibrato * 0.5 * vibAmt * std::sin(vibPhase) / 12.0) : outHz;
+        const double hz = p.vibrato > 0 ? outHz * std::exp2(p.vibrato * 0.3 * vibAmt * std::sin(vibPhase) / 12.0) : outHz;
         theta += 2 * kPi * hz / sr; if (theta > 2 * kPi) theta -= 2 * kPi;
 
         float synth = 0;
@@ -150,12 +152,13 @@ private:
             const float a = diff[pick - 1], b = diff[pick], c = diff[pick + 1], den = a - 2 * b + c;
             if (std::abs(den) > 1e-9f) shift = std::clamp(0.5f * (a - c) / den, -1.0f, 1.0f);
         }
+        lastD = diff[pick];
         return (float)(sr2 / (pick + shift));
     }
 
     // envelope espectral suave (cepstro): ignora os harmonicos, guarda so o formato das vogais
     void computeEnvelope(float lifter) {
-        for (int i = 0; i < N; ++i) { re[i] = frame[i] * window[i]; im[i] = 0; }
+        for (int i = 0; i < N; ++i) { re[i] = i < N / 2 ? frame[N / 4 + i] * window2[i] : 0.0f; im[i] = 0; }   // so a parte central (23 ms)
         fft.run(re.data(), im.data(), false);
         for (int k = 0; k <= N / 2; ++k) {
             const float l = std::log(std::sqrt(re[k] * re[k] + im[k] * im[k]) + 1.0e-6f);
@@ -178,10 +181,10 @@ private:
         const bool was = voiced;
         bool jumped = false;
         if (raw > 0 && f0 > 0 && was) {                      // a voz nao salta de oitava em 6 ms
-            if (std::abs(12 * std::log2(raw / f0)) > 3.5f) { if (++pending < 4) raw = f0; else { pending = 0; jumped = true; } }
+            if (std::abs(12 * std::log2(raw / f0)) > 3.5f) { if (++pending < 8) raw = f0; else { pending = 0; jumped = true; } }
             else pending = 0;
         } else pending = 0;
-        if (raw > 0) { voiced = true; hold = 4; }
+        if (raw > 0) { voiced = true; hold = 8; vs = 1.0f - 0.9f * std::clamp((lastD - 0.1f) / 0.3f, 0.0f, 1.0f); }
         else if (hold > 0 && was) { --hold; return; }        // aguenta falhas curtas de deteccao
         else { voiced = false; f0 = 0; note = -1; histN = 0; return; }
 
@@ -200,16 +203,19 @@ private:
         if (p.hold) { if (heldNote < 0) heldNote = note; note = heldNote; } else heldNote = -1;
 
         // correcao = (onde deve ficar) - (onde esta), suavizada. Velocidade 0 = trava na nota.
-        const float desired = note + p.transpose + p.humanize * (midi - note) - midi;
+        if (!was || note != prevNote) noteAge = 0; else noteAge += (float)(hop / sr);
+        prevNote = note;
+        const float desired = note + p.transpose - midi;
+        const double tau = p.speed / 3.0 * 0.001 * (1.0 + p.humanize * 10.0 * std::min(1.0f, noteAge / 0.5f));
         if (!was || p.speed <= 0.5f) corr = desired;
-        else corr += (desired - corr) * (float)(1.0 - std::exp(-hop / (p.speed / 3.0 * 0.001 * sr)));
+        else corr += (desired - corr) * (float)(1.0 - std::exp(-hop / (tau * sr)));
         outHz = 440.0 * std::pow(2.0, (midi + corr - 69) / 12.0);
 
         // vogais: envelope suave. "Synthetic" = mais suave e uniforme.
-        computeEnvelope(std::clamp((float)(sr / f0) * 0.6f * (1.0f - 0.35f * p.synth), 16.0f, 120.0f));
+        computeEnvelope(std::clamp((float)(sr / f0) * 0.6f * (1.0f - 0.2f * p.synth), 16.0f, 120.0f));
         float pw = 0;
-        for (int i = N / 4; i < N - N / 4; ++i) pw += frame[i] * frame[i];
-        pw /= (N / 2);
+        for (int i = N / 2 - N / 6; i < N / 2 + N / 6; ++i) pw += frame[i] * frame[i];
+        pw /= (N / 3);
 
         const double ratio = std::pow(2.0, p.formant / 12.0);
         const int used = std::min(kMaxH, (int)(std::min(16000.0, sr * 0.45) / outHz));
@@ -223,13 +229,13 @@ private:
         }
         for (int h = 0; h < used; ++h) {
             const double freq = (h + 1) * outHz;
-            float v = amax * std::pow(a[h] / amax, 1.0f + 0.3f * p.synth);   // vogais mais "desenhadas"
+            float v = amax * std::pow(a[h] / amax, 1.0f + 0.15f * p.synth);   // vogais mais "desenhadas"
             v *= std::pow((float)std::clamp(freq / 800.0, 1.0, 8.0), 0.6f * p.bright);
             v *= (h % 2 == 1) ? 1.0f - 0.7f * std::max(0.0f, p.timbre) : 1.0f + 0.5f * std::min(0.0f, p.timbre);
             a[h] = v; ss += v * v;
         }
         const float scale = ss > 0 ? std::sqrt(2.0f * pw / ss) : 0.0f;      // mantem a energia da voz original
-        const float follow = was ? 0.7f - 0.3f * p.synth : 1.0f;
+        const float follow = 1.0f;
         for (int h = 0; h < kMaxH; ++h) target[h] += (a[h] * scale - target[h]) * follow;
         if (!was) for (int h = 0; h < kMaxH; ++h) amp[h] = 0;
     }
@@ -237,9 +243,9 @@ private:
     double sr = 44100, theta = 0, vibPhase = 0, outHz = 110;
     int N = 2048, hop = 256, pos = 0, count = 0, pending = 0, hold = 0, histN = 0;
     bool voiced = false;
-    float f0 = 0, note = -1, heldNote = -1, corr = 0, voiceGain = 0, lp = 0, vibAmt = 0, vg = 0, ag = 0, lpk = 0, hist[3] = {};
+    float lastD = 0, vs = 1, noteAge = 0, prevNote = -1, f0 = 0, note = -1, heldNote = -1, corr = 0, voiceGain = 0, lp = 0, vibAmt = 0, vg = 0, ag = 0, lpk = 0, hist[3] = {};
     float amp[kMaxH] = {}, target[kMaxH] = {}, phaseOff[kMaxH] = {};
-    std::vector<float> ring, frame, yin, diff, window, re, im, env;
+    std::vector<float> ring, frame, yin, diff, window, window2, re, im, env;
     FFT fft;
 };
 } // namespace loid
