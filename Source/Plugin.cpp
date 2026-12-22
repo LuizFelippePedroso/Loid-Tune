@@ -172,6 +172,10 @@ struct Look : juce::LookAndFeel_V4 {
         setColour(juce::Slider::textBoxTextColourId, ink);
         setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
         setColour(juce::Label::textColourId, ink);
+        setColour(juce::Label::textWhenEditingColourId, ink);
+        setColour(juce::TextEditor::highlightColourId, turq.withAlpha(0.35f));
+        setColour(juce::TextEditor::highlightedTextColourId, ink);
+        setColour(juce::CaretComponent::caretColourId, ink);
         setColour(juce::BubbleComponent::backgroundColourId, Colour(0xfff7f9fb));
         setColour(juce::BubbleComponent::outlineColourId, Colour(0xffcfd7de));
     }
@@ -253,35 +257,33 @@ struct Knob : juce::Slider {
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> att;
 };
 
-// painel da engrenagem: presets + controles de timbre que nao aparecem na tela principal
+// painel da engrenagem: controles de timbre que nao aparecem na tela principal
 struct Settings : juce::Component {
     Settings(LoidTune& p) {
-        for (int i = 0; i < p.getNumPrograms(); ++i) preset.addItem(p.getProgramName(i), i + 1);
-        preset.setTextWhenNothingSelected("PRESET");
-        if (p.getCurrentProgram() >= 0) preset.setSelectedId(p.getCurrentProgram() + 1, juce::dontSendNotification);
-        preset.onChange = [this, &p] { p.applyPreset(preset.getSelectedId() - 1); };
-        addAndMakeVisible(preset);
         static const char* ids[] = { "synth", "timbre", "bright", "consonant", "transpose", "mix", "output" };
         static const char* names[] = { "SYNTHETIC", "TIMBRE", "BRIGHTNESS", "CONSONANT", "PITCH (st)", "MIX", "OUTPUT (dB)" };
         for (int i = 0; i < 7; ++i) {
             auto& s = rows[i];
             s.slider.setSliderStyle(juce::Slider::LinearHorizontal);
             s.slider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 44, 20);
+            // cor definida no proprio slider: sem isso a caixa nasce com texto branco
+            s.slider.setColour(juce::Slider::textBoxTextColourId, ink);
+            s.slider.setColour(juce::Slider::textBoxBackgroundColourId, juce::Colours::white);
+            s.slider.setColour(juce::Slider::textBoxOutlineColourId, Colour(0xffcfd7de));
             s.label.setText(names[i], juce::dontSendNotification);
             s.label.setFont(font(13));
             addAndMakeVisible(s.slider); addAndMakeVisible(s.label);
             s.att = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(p.state, ids[i], s.slider);
         }
-        setSize(340, 56 + 7 * 34);
+        setSize(340, 24 + 7 * 34);
     }
     void paint(juce::Graphics& g) override { g.fillAll(Colour(0xfff7f9fb)); }
     void resized() override {
         auto b = getLocalBounds().reduced(12);
-        preset.setBounds(b.removeFromTop(28)); b.removeFromTop(10);
         for (auto& r : rows) { auto row = b.removeFromTop(34); r.label.setBounds(row.removeFromLeft(96)); r.slider.setBounds(row); }
     }
     struct Row { juce::Slider slider; juce::Label label; std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> att; };
-    juce::ComboBox preset; Row rows[7];
+    Row rows[7];
 };
 }
 
@@ -293,12 +295,13 @@ public:
           vibrato(p.state, "vibrato", false), humanize(p.state, "humanize", true) {
         setLookAndFeel(&look);
         for (auto* k : { &retune, &formant, &vibrato, &humanize }) addAndMakeVisible(k);
-        viewBox.addItemList({ "ADVANCED", "BASIC" }, 1); viewBox.setSelectedId(1, juce::dontSendNotification);
-        viewBox.onChange = [this] { setSize(W, viewBox.getSelectedId() == 1 ? H : 527); repaint(); };
+        for (int i = 0; i < p.getNumPrograms(); ++i) presetBox.addItem(p.getProgramName(i), i + 1);
+        presetBox.setSelectedId(p.getCurrentProgram() + 1, juce::dontSendNotification);
+        presetBox.onChange = [this] { proc.applyPreset(presetBox.getSelectedId() - 1); };
         if (auto* c = dynamic_cast<juce::AudioParameterChoice*>(p.state.getParameter("key"))) keyBox.addItemList(c->choices, 1);
         if (auto* c = dynamic_cast<juce::AudioParameterChoice*>(p.state.getParameter("scale"))) scaleBox.addItemList(c->choices, 1);
         holdBtn.setClickingTogglesState(true);
-        for (auto* c : { (juce::Component*)&viewBox, (juce::Component*)&keyBox, (juce::Component*)&scaleBox, (juce::Component*)&holdBtn }) addAndMakeVisible(c);
+        for (auto* c : { (juce::Component*)&presetBox, (juce::Component*)&keyBox, (juce::Component*)&scaleBox, (juce::Component*)&holdBtn }) addAndMakeVisible(c);
         keyAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(p.state, "key", keyBox);
         scaleAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(p.state, "scale", scaleBox);
         holdAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.state, "hold", holdBtn);
@@ -311,7 +314,7 @@ public:
     void resized() override {
         retune.setBounds(R(78, 176, 160, 160)); formant.setBounds(R(164, 378, 160, 160));
         vibrato.setBounds(R(1106, 176, 160, 160)); humanize.setBounds(R(1019, 378, 160, 160));
-        viewBox.setBounds(R(295, 47, 93, 25)); keyBox.setBounds(R(406, 47, 50, 25)); scaleBox.setBounds(R(474, 47, 114, 25));
+        presetBox.setBounds(R(295, 47, 190, 25)); keyBox.setBounds(R(498, 47, 50, 25)); scaleBox.setBounds(R(566, 47, 114, 25));
         holdBtn.setBounds(R(636, 513, 72, 28));
         background = {};
     }
@@ -362,6 +365,8 @@ private:
     }
 
     void timerCallback() override {
+        if (presetBox.getSelectedId() != proc.getCurrentProgram() + 1 && !presetBox.isPopupActive())
+            presetBox.setSelectedId(proc.getCurrentProgram() + 1, juce::dontSendNotification);
         const float d = proc.detHz.load(), n = proc.noteNow.load();
         voiced = d > 0 && n > 0;
         if (voiced) {
@@ -395,9 +400,9 @@ private:
         g.setFont(font(36));
         g.drawText("LOID-TUNE", 88, 24, 200, 50, juce::Justification::centredLeft);
         g.setColour(soft); g.setFont(font(14, false));
-        g.drawText("VIEW", 295, 26, 90, 18, juce::Justification::left);
-        g.drawText("KEY", 406, 26, 50, 18, juce::Justification::left);
-        g.drawText("SCALE", 474, 26, 110, 18, juce::Justification::left);
+        g.drawText("PRESET", 295, 26, 90, 18, juce::Justification::left);
+        g.drawText("KEY", 498, 26, 50, 18, juce::Justification::left);
+        g.drawText("SCALE", 566, 26, 110, 18, juce::Justification::left);
         // engrenagem
         juce::Path gear; const juce::Point<float> gc(1297, 50);
         for (int i = 0; i < 16; ++i) { const float a = i * juce::MathConstants<float>::twoPi / 16, r = (i % 2) ? 11.0f : 14.0f;
@@ -521,7 +526,7 @@ private:
     LoidTune& proc;
     ui::Look look;
     ui::Knob retune, formant, vibrato, humanize;
-    juce::ComboBox viewBox, keyBox, scaleBox;
+    juce::ComboBox presetBox, keyBox, scaleBox;
     juce::TextButton holdBtn { "HOLD" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> keyAtt, scaleAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> holdAtt;
