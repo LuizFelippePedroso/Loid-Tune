@@ -72,7 +72,8 @@ public:
         for (int i = 0; i < N; ++i) window[i] = (float)(0.5 - 0.5 * std::cos(2 * kPi * i / N));
         window2.resize(N / 2);
         for (int i = 0; i < N / 2; ++i) window2[i] = (float)(0.5 - 0.5 * std::cos(2 * kPi * i / (N / 2)));
-        for (int h = 0; h < kMaxH; ++h) phaseOff[h] = 0.0f;
+        for (int h = 0; h < kMaxH; ++h) phaseOff[h] = (float)(-kPi * h * (h + 1) / 40.0);   // espalha os picos
+        release = (float)std::exp(-1.0 / (0.08 * sr));
         vg = (float)(1.0 - std::exp(-1.0 / (0.006 * sr)));
         ag = (float)(1.0 - std::exp(-1.0 / (0.0025 * sr)));
         lpk = (float)(1.0 - std::exp(-2 * kPi * 3500.0 / sr));
@@ -82,7 +83,7 @@ public:
         std::fill(ring.begin(), ring.end(), 0.0f);
         pos = count = pending = hold = 0; theta = vibPhase = 0; vibAmt = 0;
         voiced = false; voiceGain = lp = 0; f0 = 0; outHz = 110; note = heldNote = -1; corr = 0;
-        histN = 0; lastD = 0; vs = 1; noteAge = 0; prevNote = -1;
+        histN = 0; settle = smooth = 0; air = inPeak = 0; limit = 1; lastD = 0; vs = 1; noteAge = 0; prevNote = -1;
         for (int h = 0; h < kMaxH; ++h) amp[h] = target[h] = 0;
     }
     int latency() const { return N / 2; }
@@ -96,7 +97,8 @@ public:
         pos = (pos + 1) % N;
         if (++count >= hop) { count = 0; analyse(); }
 
-        voiceGain += ((voiced ? vs : 0.0f) - voiceGain) * vg;
+        voiceGain += ((voiced ? 1.0f : 0.0f) - voiceGain) * vg;
+        air += ((voiced ? 1.0f - vs : 0.0f) - air) * vg;          // 0 = voz limpa, 1 = soprosa/rouca
         vibAmt = voiced ? std::min(1.0f, vibAmt + (float)(1.0 / (0.3 * sr))) : 0.0f;
         vibPhase += 2 * kPi * 5.5 / sr; if (vibPhase > 2 * kPi) vibPhase -= 2 * kPi;
         const double hz = p.vibrato > 0 ? outHz * std::exp2(p.vibrato * 0.5 * vibAmt * std::sin(vibPhase) / 12.0) : outHz;
@@ -109,10 +111,14 @@ public:
             if (amp[h] > 1.0e-7f) synth += amp[h] * (float)std::sin((h + 1) * theta + phaseOff[h]);
         }
         lp += (dry - lp) * lpk;
-        const float vowel = synth + (dry - lp) * 0.35f * p.consonant;
+        const float vowel = synth + (dry - lp) * (0.35f * p.consonant + 0.55f * air);
         const float unvoiced = dry * (0.8f + 0.5f * p.consonant);
         const float wet = voiceGain * vowel + (1 - voiceGain) * unvoiced;
-        return (dry + (wet - dry) * p.mix) * std::pow(10.0f, p.outputDb / 20.0f);
+        // limitador: a saida nao passa do volume da entrada (grito e voz forte nao estouram)
+        inPeak = std::max(std::abs(dry), inPeak * release);
+        const float ceiling = std::min(0.98f, inPeak * 1.15f + 0.001f);
+        limit = std::min(std::min(1.0f, limit + (1.0f - limit) * (1.0f - release)), ceiling / std::max(std::abs(wet), ceiling));
+        return (dry + (wet * limit - dry) * p.mix) * std::pow(10.0f, p.outputDb / 20.0f);
     }
 
 private:
@@ -147,6 +153,16 @@ private:
         for (int t = lo + 1; t < hi; ++t)
             if (diff[t] <= bestV + 0.08f && diff[t] <= diff[t - 1] && diff[t] <= diff[t + 1] && repeats(t)) { pick = t; break; }
         if (!pick) return 0;
+        // drive/rouquidao: aparece um sub-tom uma oitava abaixo. Se o periodo da METADE ainda repete
+        // razoavelmente, fica nele (com mais tolerancia se era a nota que ja estava soando).
+        for (int oct = 0; oct < 2 && pick / 2 >= lo; ++oct) {
+            int best = pick / 2;
+            const int tol = pick / 50 + 2;
+            for (int t = std::max(lo, pick / 2 - tol); t <= std::min(hi, pick / 2 + tol); ++t) if (diff[t] < diff[best]) best = t;
+            const bool same = f0 > 0 && std::abs(12 * std::log2((float)(sr2 / best) / f0)) < 2.0f;
+            if (diff[best] > (same ? 0.65f : 0.3f)) break;
+            pick = best;
+        }
         float shift = 0;
         if (pick > 1 && pick < hi) {
             const float a = diff[pick - 1], b = diff[pick], c = diff[pick + 1], den = a - 2 * b + c;
@@ -181,7 +197,7 @@ private:
         const bool was = voiced;
         bool jumped = false;
         if (raw > 0 && f0 > 0 && was) {                      // a voz nao salta de oitava em 6 ms
-            if (std::abs(12 * std::log2(raw / f0)) > 3.5f) { if (++pending < 8) raw = f0; else { pending = 0; jumped = true; } }
+            if (std::abs(12 * std::log2(raw / f0)) > 3.5f) { if (++pending < (lastD < 0.1f ? 3 : 8)) raw = f0; else { pending = 0; jumped = true; } }
             else pending = 0;
         } else pending = 0;
         if (raw > 0) { voiced = true; hold = 8; vs = 1.0f - (0.9f - 0.6f * p.synth) * std::clamp((lastD - 0.1f) / 0.3f, 0.0f, 1.0f); }
@@ -196,9 +212,15 @@ private:
 
         // nota alvo, com histerese para nao ficar trocando entre duas notas
         const int mask = p.mask >= 0 ? p.mask : makeMask(p.key, p.scale);
-        const float q = quantize(midi, mask);
+        if (!was || jumped || std::abs(midi - smooth) > 1.5f) smooth = midi;
+        else smooth += (midi - smooth) * (float)(1.0 - std::exp(-hop / (0.09 * sr)));
+        const float q = quantize(smooth, mask);
         if (note < 0 || ((mask >> (((int)std::lround(note) % 12 + 12) % 12)) & 1) == 0
-            || (q != note && std::abs(midi - note) > std::abs(midi - q) + 0.24f)) note = q;
+            || (q != note && std::abs(smooth - note) > std::abs(smooth - q) + 0.5f)) note = q;
+        // ...mas se a voz pousou numa nota nova e ficou 60 ms nela, troca logo
+        const float near = quantize(midi, mask);
+        if (near != note && std::abs(midi - near) < 0.2f) { settle += (float)(hop / sr); if (settle > 0.06f) { note = near; smooth = midi; } }
+        else settle = 0;
 
         if (p.hold) { if (heldNote < 0) heldNote = note; note = heldNote; } else heldNote = -1;
 
@@ -243,7 +265,7 @@ private:
     double sr = 44100, theta = 0, vibPhase = 0, outHz = 110;
     int N = 2048, hop = 256, pos = 0, count = 0, pending = 0, hold = 0, histN = 0;
     bool voiced = false;
-    float lastD = 0, vs = 1, noteAge = 0, prevNote = -1, f0 = 0, note = -1, heldNote = -1, corr = 0, voiceGain = 0, lp = 0, vibAmt = 0, vg = 0, ag = 0, lpk = 0, hist[3] = {};
+    float settle = 0, smooth = 0, air = 0, inPeak = 0, limit = 1, release = 0, lastD = 0, vs = 1, noteAge = 0, prevNote = -1, f0 = 0, note = -1, heldNote = -1, corr = 0, voiceGain = 0, lp = 0, vibAmt = 0, vg = 0, ag = 0, lpk = 0, hist[3] = {};
     float amp[kMaxH] = {}, target[kMaxH] = {}, phaseOff[kMaxH] = {};
     std::vector<float> ring, frame, yin, diff, window, window2, re, im, env;
     FFT fft;
