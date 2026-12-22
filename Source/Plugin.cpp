@@ -56,6 +56,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout layout() {
     knob("bright", "Brightness", 0, 100, 35);
     knob("consonant", "Consonant Clarity", 0, 100, 50);
     knob("mix", "Mix", 0, 100, 100);
+    knob("expression", "Expression", 0, 100, 70);
     knob("output", "Output (dB)", -24, 12, 0);
     return l;
 }
@@ -91,6 +92,7 @@ public:
         p.speed = get("speed"); p.formant = get("formant"); p.vibrato = get("vibrato") / 100;
         p.humanize = get("humanize") / 100; p.transpose = get("transpose");
         p.synth = get("synth") / 100; p.timbre = get("timbre") / 100; p.bright = get("bright") / 100;
+        p.expression = get("expression") / 100;
         p.consonant = get("consonant") / 100; p.mix = get("mix") / 100; p.outputDb = get("output");
         p.hold = get("hold") > 0.5f;
         const int channels = buffer.getNumChannels();
@@ -275,9 +277,9 @@ struct Knob : juce::Slider {
 // painel da engrenagem: controles de timbre que nao aparecem na tela principal
 struct Settings : juce::Component {
     Settings(LoidTune& p) {
-        static const char* ids[] = { "synth", "timbre", "bright", "consonant", "transpose", "mix", "output" };
-        static const char* names[] = { "SYNTHETIC", "TIMBRE", "BRIGHTNESS", "CONSONANT", "PITCH (st)", "MIX", "OUTPUT (dB)" };
-        for (int i = 0; i < 7; ++i) {
+        static const char* ids[] = { "expression", "synth", "timbre", "bright", "consonant", "transpose", "mix", "output" };
+        static const char* names[] = { "EXPRESSION", "SYNTHETIC", "TIMBRE", "BRIGHTNESS", "CONSONANT", "PITCH (st)", "MIX", "OUTPUT (dB)" };
+        for (int i = 0; i < 8; ++i) {
             auto& s = rows[i];
             s.slider.setSliderStyle(juce::Slider::LinearHorizontal);
             s.slider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 44, 20);
@@ -290,7 +292,7 @@ struct Settings : juce::Component {
             addAndMakeVisible(s.slider); addAndMakeVisible(s.label);
             s.att = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(p.state, ids[i], s.slider);
         }
-        setSize(340, 24 + 7 * 34);
+        setSize(340, 24 + 8 * 34);
     }
     void paint(juce::Graphics& g) override { g.fillAll(Colour(0xfff7f9fb)); }
     void resized() override {
@@ -298,7 +300,7 @@ struct Settings : juce::Component {
         for (auto& r : rows) { auto row = b.removeFromTop(34); r.label.setBounds(row.removeFromLeft(96)); r.slider.setBounds(row); }
     }
     struct Row { juce::Slider slider; juce::Label label; std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> att; };
-    Row rows[7];
+    Row rows[8];
 };
 }
 

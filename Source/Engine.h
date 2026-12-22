@@ -15,6 +15,7 @@ struct Params {
     float transpose = 0, speed = 20, formant = 0, synth = 0.85f, timbre = 0, bright = 0.3f,
           humanize = 0, consonant = 0.5f, vibrato = 0, mix = 1, outputDb = 0;
     bool hold = false;                    // trava a nota atual
+    float expression = 0.7f;              // quanto sussurro/drive/falsete/yodel viram versoes sinteticas
 };
 
 inline int makeMask(int key, int scale) {
@@ -57,6 +58,56 @@ private:
     int n = 0; std::vector<int> rev; std::vector<float> cs, sn;
 };
 
+// Vocoder de ruido: mede o formato do sussurro em 24 faixas e refaz com ruido digital.
+class Whisper {
+public:
+    static constexpr int K = 24;
+    void prepare(double sampleRate) { sr = sampleRate; for (int k = 0; k < K; ++k) { hz[k] = 140.0 * std::pow(10500.0 / 140.0, k / (double)(K - 1)); set(in[k], hz[k]); } shift = bright = 1.0e9f; reset(); }
+    void reset() { for (int k = 0; k < K; ++k) { in[k].z1 = in[k].z2 = out[k].z1 = out[k].z2 = 0; e[k] = 0; } total = 0; seed = 22222; }
+    float process(float x, float formant, float br, float synthAmt) {
+        if (formant != shift || br != bright) {                     // so recalcula quando o controle muda
+            shift = formant; bright = br;
+            const double r = std::pow(2.0, formant / 12.0);
+            for (int k = 0; k < K; ++k) {
+                const double f = std::min(hz[k] * r, sr * 0.42);
+                set(out[k], f);
+                const double noisePower = (1.0 / 3.0) * (kPi / 2) * f / Q / (sr / 2);        // deixa toda faixa com o mesmo volume
+                gain[k] = (float)(std::pow(std::clamp(f / 1000.0, 1.0, 8.0), 0.5 * br) / std::sqrt(noisePower));
+            }
+        }
+        const float follow = (float)(1.0 - std::exp(-1.0 / ((0.006 + 0.012 * synthAmt) * sr)));
+        seed = seed * 1664525u + 1013904223u;
+        const float noise = (float)(seed >> 8) / 8388608.0f - 1.0f;
+        float y = 0, sum = 1.0e-12f;
+        for (int k = 0; k < K; ++k) {
+            const float a = in[k].run(x);
+            e[k] += (a * a - e[k]) * follow;
+            sum += e[k];
+            y += out[k].run(noise) * gain[k] * std::sqrt(e[k]);
+        }
+        total += (x * x - total) * follow;
+        return y * std::sqrt(total / sum);                          // mesmo volume do original
+    }
+    // sussurro tem o peso nas vogais (graves/medios); "s" e "ch" tem o peso no agudo
+    bool looksLikeWhisper() const {
+        float low = 0, high = 0;
+        for (int k = 0; k < K; ++k) { if (hz[k] > 250 && hz[k] < 3500) low += e[k]; else if (hz[k] > 4200) high += e[k]; }
+        return total > 1.0e-5f && low > 1.3f * high;
+    }
+private:
+    static constexpr double Q = 5.0;
+    struct Band { float b = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+        float run(float x) { const float y = b * x + z1; z1 = z2 - a1 * y; z2 = -b * x - a2 * y; return y; } };
+    void set(Band& f, double freq) const {
+        const double w = 2 * kPi * freq / sr, al = std::sin(w) / (2 * Q), a0 = 1 + al;
+        f.b = (float)(al / a0); f.a1 = (float)(-2 * std::cos(w) / a0); f.a2 = (float)((1 - al) / a0);
+    }
+    double sr = 44100, hz[K] = {};
+    Band in[K], out[K];
+    float e[K] = {}, gain[K] = {}, total = 0, shift = 0, bright = 0;
+    unsigned seed = 22222;
+};
+
 class Engine {
 public:
     static constexpr int kMaxH = 80;
@@ -77,9 +128,14 @@ public:
         vg = (float)(1.0 - std::exp(-1.0 / (0.006 * sr)));
         ag = (float)(1.0 - std::exp(-1.0 / (0.0025 * sr)));
         lpk = (float)(1.0 - std::exp(-2 * kPi * 3500.0 / sr));
+        whUp = (float)(1.0 - std::exp(-1.0 / (0.035 * sr)));
+        whDown = (float)(1.0 - std::exp(-1.0 / (0.012 * sr)));
+        flipDecay = (float)std::exp(-1.0 / (0.012 * sr));
+        whisper.prepare(sr);
         reset();
     }
     void reset() {
+        whisper.reset(); wh = grit = gritTarget = falsetto = tension = flip = 0; avgDb = -100; subPhase = 0; airLp = 0; subness = 0;
         std::fill(ring.begin(), ring.end(), 0.0f);
         pos = count = pending = hold = 0; theta = vibPhase = 0; vibAmt = 0;
         voiced = false; voiceGain = lp = 0; f0 = 0; outHz = 110; note = heldNote = -1; corr = 0;
@@ -111,12 +167,32 @@ public:
             if (amp[h] > 1.0e-7f) synth += amp[h] * (float)std::sin((h + 1) * theta + phaseOff[h]);
         }
         lp += (dry - lp) * lpk;
-        const float vowel = synth + (dry - lp) * (0.35f * p.consonant + 0.55f * air);
-        const float unvoiced = dry * (0.8f + 0.5f * p.consonant);
+        const float ex = p.expression;
+        const float voc = whisper.process(dry, p.formant, p.bright, p.synth);
+        airLp += (voc - airLp) * lpk;
+
+        // drive/growl: sub-tom uma oitava abaixo + leve saturacao (como o GWL de um banco de voz)
+        grit += (gritTarget * ex - grit) * ag;
+        subPhase += kPi * hz / sr; if (subPhase > 2 * kPi) subPhase -= 2 * kPi;
+        if (grit > 0.001f) {
+            synth *= 1.0f + 0.8f * grit * (float)std::sin(subPhase);
+            synth += (std::tanh(synth * 6.0f) / 3.0f - synth) * 0.5f * grit;
+        }
+        // yodel/virada de registro: uma "quebra" curtinha e marcada
+        synth *= 1.0f - 0.7f * ex * flip;
+        flip *= flipDecay;
+        // ar da voz soprosa e do falsete: vira ruido sintetico conforme a Expression
+        const float breath = std::min(1.0f, air + 0.45f * falsetto * ex);
+        const float vowel = synth + (dry - lp) * (0.35f * p.consonant + 0.55f * air * (1 - ex)) + (voc - airLp) * 0.7f * breath * ex;
+        // sussurro -> sussurro sintetico (consoantes curtas e "s" continuam naturais, para entender a letra)
+        const float want = !voiced && whisper.looksLikeWhisper() ? 1.0f : 0.0f;
+        wh += (want - wh) * (want > wh ? whUp : whDown);
+        const float natural = dry * (0.8f + 0.5f * p.consonant);
+        const float unvoiced = natural + (voc * 0.82f - natural) * wh * std::min(1.0f, 1.5f * ex) * (0.6f + 0.4f * p.synth);
         const float wet = voiceGain * vowel + (1 - voiceGain) * unvoiced;
         // limitador: a saida nao passa do volume da entrada (grito e voz forte nao estouram)
         inPeak = std::max(std::abs(dry), inPeak * release);
-        const float ceiling = std::min(0.98f, inPeak * 1.15f + 0.001f);
+        const float ceiling = std::min(0.98f, inPeak * 1.6f + 0.001f);
         limit = std::min(std::min(1.0f, limit + (1.0f - limit) * (1.0f - release)), ceiling / std::max(std::abs(wet), ceiling));
         return (dry + (wet * limit - dry) * p.mix) * std::pow(10.0f, p.outputDb / 20.0f);
     }
@@ -169,6 +245,12 @@ private:
             if (std::abs(den) > 1e-9f) shift = std::clamp(0.5f * (a - c) / den, -1.0f, 1.0f);
         }
         lastD = diff[pick];
+        subness = 0;                                        // o dobro do periodo repete bem melhor = drive
+        if (2 * pick + 2 <= hi) {
+            float twice = 1.0f;
+            for (int t = 2 * pick - 2; t <= 2 * pick + 2; ++t) twice = std::min(twice, diff[t]);
+            subness = std::clamp((lastD - twice - 0.02f) / 0.12f, 0.0f, 1.0f);
+        }
         return (float)(sr2 / (pick + shift));
     }
 
@@ -202,7 +284,8 @@ private:
         } else pending = 0;
         if (raw > 0) { voiced = true; hold = 8; vs = 1.0f - (0.9f - 0.6f * p.synth) * std::clamp((lastD - 0.1f) / 0.3f, 0.0f, 1.0f); }
         else if (hold > 0 && was) { --hold; return; }        // aguenta falhas curtas de deteccao
-        else { voiced = false; f0 = 0; note = -1; histN = 0; return; }
+        else { voiced = false; f0 = 0; note = -1; histN = 0; gritTarget = falsetto = 0; return; }
+        gritTarget = subness;
 
         float midi = 69 + 12 * std::log2(raw / 440.0f);
         if (!was || jumped || histN == 0) { hist[0] = hist[1] = hist[2] = midi; histN = 3; }
@@ -229,7 +312,10 @@ private:
         prevNote = note;
         const float desired = note + p.transpose - midi;
         const double tau = p.speed / 3.0 * 0.001 * (1.0 + p.humanize * 10.0 * std::min(1.0f, noteAge / 0.5f));
-        if (!was || p.speed <= 0.5f) corr = desired;
+        const bool leap = was && lastMidi > 0 && std::abs(midi - lastMidi) > 3.5f;    // virada de yodel
+        lastMidi = midi;
+        if (leap) flip = 1.0f;
+        if (!was || leap || p.speed <= 0.5f) corr = desired;
         else corr += (desired - corr) * (float)(1.0 - std::exp(-hop / (tau * sr)));
         outHz = 440.0 * std::pow(2.0, (midi + corr - 69) / 12.0);
 
@@ -240,6 +326,11 @@ private:
         pw /= (N / 3);
 
         const double ratio = std::pow(2.0, p.formant / 12.0);
+        // grito/emocao: bem mais forte que o seu normal = timbre mais aberto e brilhante
+        const float db = 10.0f * std::log10(pw + 1.0e-9f);
+        if (avgDb < -90) avgDb = db; else avgDb += (db - avgDb) * (float)(1.0 - std::exp(-hop / (2.0 * sr)));
+        tension += (std::clamp((db - avgDb - 2.0f) / 8.0f, 0.0f, 1.0f) - tension) * 0.1f;
+        const float brightNow = std::min(1.2f, p.bright + 0.6f * tension * p.expression);
         const int used = std::min(kMaxH, (int)(std::min(16000.0, sr * 0.45) / outHz));
         float a[kMaxH] = {}, amax = 1e-9f, ss = 0;
         for (int h = 0; h < used; ++h) {
@@ -249,10 +340,15 @@ private:
             a[h] = env[i] + (env[i + 1] - env[i]) * fr;
             amax = std::max(amax, a[h]);
         }
+        // falsete: tom alto em que quase so a fundamental soa
+        float upper = 0;
+        for (int h = 1; h < used; ++h) upper += a[h] * a[h];
+        const bool head = f0 > 300.0f && upper < 0.35f * a[0] * a[0];
+        falsetto += ((head ? 1.0f : 0.0f) - falsetto) * 0.08f;
         for (int h = 0; h < used; ++h) {
             const double freq = (h + 1) * outHz;
             float v = amax * std::pow(a[h] / amax, 1.0f + 0.3f * p.synth);   // vogais mais "desenhadas"
-            v *= std::pow((float)std::clamp(freq / 800.0, 1.0, 8.0), 0.6f * p.bright);
+            v *= std::pow((float)std::clamp(freq / 800.0, 1.0, 8.0), 0.6f * brightNow);
             v *= (h % 2 == 1) ? 1.0f - 0.7f * std::max(0.0f, p.timbre) : 1.0f + 0.5f * std::min(0.0f, p.timbre);
             a[h] = v; ss += v * v;
         }
@@ -265,6 +361,9 @@ private:
     double sr = 44100, theta = 0, vibPhase = 0, outHz = 110;
     int N = 2048, hop = 256, pos = 0, count = 0, pending = 0, hold = 0, histN = 0;
     bool voiced = false;
+    Whisper whisper;
+    float wh = 0, whUp = 0, whDown = 0, airLp = 0, grit = 0, gritTarget = 0, subness = 0, falsetto = 0, tension = 0, flip = 0, flipDecay = 0, avgDb = -100, lastMidi = 0;
+    double subPhase = 0;
     float settle = 0, smooth = 0, air = 0, inPeak = 0, limit = 1, release = 0, lastD = 0, vs = 1, noteAge = 0, prevNote = -1, f0 = 0, note = -1, heldNote = -1, corr = 0, voiceGain = 0, lp = 0, vibAmt = 0, vg = 0, ag = 0, lpk = 0, hist[3] = {};
     float amp[kMaxH] = {}, target[kMaxH] = {}, phaseOff[kMaxH] = {};
     std::vector<float> ring, frame, yin, diff, window, window2, re, im, env;
