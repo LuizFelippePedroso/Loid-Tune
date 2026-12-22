@@ -6,16 +6,30 @@ namespace {
 // nome, transpose, retune, formant, synth, timbre, bright, humanize, consonant, vibrato  (tudo em unidades do painel)
 struct Preset { const char* name; float transpose, speed, formant, synth, timbre, bright, humanize, consonant, vibrato; };
 const Preset presets[] = {
-    { "Classic Vocaloid",    0, 15,  1,  85,   0,  35,  0,  50, 0 },
-    { "Bright Anime Voice",  0, 20,  3,  75,   0,  70,  5,  60, 0 },
-    { "Synthetic Male",      0, 15, -1,  80,   0,  25,  0,  50, 0 },
-    { "Synthetic Female",    0, 15,  3,  80,   0,  40,  0,  50, 0 },
-    { "Deep Vocaloid",       0, 20, -4,  85, -20,  20,  0,  50, 0 },
-    { "Robotic Vocal",       0,  0,  0, 100,  60,  40,  0,  40, 0 },
-    { "Soft Vocaloid",       0, 40,  2,  60, -30,  10, 20,  30, 0 },
-    { "Aggressive Vocaloid", 0,  5,  1,  90,   0,  90,  0, 100, 0 },
-    { "J-Pop Vocal",         0, 25,  2,  75,   0,  55, 10,  70, 0 },
-    { "Hyper Digital",       0,  0,  5, 100,  30,  80,  0,  60, 0 },
+    // CLASSIC
+    { "Classic Vocaloid",   0, 15,  1,  85,   0, 35,  0,  50,  0 },
+    { "Anime Idol",         0, 15,  3,  80,   0, 70,  5,  65, 30 },
+    { "Digital Diva",       0,  8,  4,  95,  10, 65,  0,  60, 20 },
+    { "Synthetic Boy",      0, 12, -1,  85,  10, 45,  0,  55, 10 },
+    { "Androgynoid",        0, 10,  1,  95,  30, 45,  0,  45,  0 },
+    // MODERN
+    { "Crystal Voice",      0, 12,  2,  80, -10, 90,  0,  70, 15 },
+    { "Soft Vocaloid",      0, 40,  2,  60, -20, 10, 20,  30, 25 },
+    { "Hyper Vocaloid",     0,  0,  5, 100,  30, 80,  0,  60,  0 },
+    { "Future Diva",        0,  5,  3,  90,  20, 85,  0,  70, 35 },
+    { "Darkloid",           0, 15, -3,  90,  25, 15,  0,  45, 15 },
+    // EXPERIMENTAL
+    { "Robot Singer",       0,  0,  0, 100,  60, 40,  0,  40,  0 },
+    { "Vocal Synth",        0,  0,  0, 100,  85, 55,  0,  10,  0 },
+    { "Glitchloid",         0,  0,  6, 100,  80, 75,  0, 100,  0 },
+    { "Retro Synth Vocal",  0,  5, -1, 100, 100, 20,  0,  15,  0 },
+    { "Cyber Diva",         0,  3,  4, 100,  15, 95,  0,  80, 40 },
+    // MALE
+    { "Vocaloid Tenor",     0, 15,  0,  85,   0, 60,  5,  55, 20 },
+    { "Vocaloid Baritone",  0, 18, -2,  85,   0, 35,  5,  50, 15 },
+    { "Vocaloid Bass",      0, 22, -4,  85,   0, 20,  5,  45, 10 },
+    { "Male Idol",          0, 15,  1,  75,   0, 55, 10,  60, 25 },
+    { "Digital Prince",     0, 30, -1,  70, -10, 30, 20,  40, 35 },
 };
 const char* presetIds[] = { "transpose", "speed", "formant", "synth", "timbre", "bright", "humanize", "consonant", "vibrato" };
 
@@ -32,14 +46,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout layout() {
     l.add(std::make_unique<juce::AudioParameterChoice>(juce::ParameterID { "scale", 1 }, "Scale",
           juce::StringArray { "CHROMATIC", "MAJOR", "MINOR", "MINOR PENT." }, 0));
     l.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { "hold", 1 }, "Hold", false));
-    knob("speed", "Retune", 0, 200, 20);
+    knob("speed", "Retune", 0, 200, 15);
     knob("formant", "Formant", -12, 12, 0);
     knob("vibrato", "Vibrato", 0, 100, 0);
     knob("humanize", "Humanize", 0, 100, 0);
     knob("transpose", "Pitch (semitones)", -24, 24, 0);
     knob("synth", "Synthetic Amount", 0, 100, 85);
     knob("timbre", "Timbre", -100, 100, 0);
-    knob("bright", "Brightness", 0, 100, 30);
+    knob("bright", "Brightness", 0, 100, 35);
     knob("consonant", "Consonant Clarity", 0, 100, 50);
     knob("mix", "Mix", 0, 100, 100);
     knob("output", "Output (dB)", -24, 12, 0);
@@ -162,6 +176,7 @@ struct Look : juce::LookAndFeel_V4 {
         setColour(juce::ComboBox::backgroundColourId, pill);
         setColour(juce::PopupMenu::backgroundColourId, Colour(0xfff7f9fb));
         setColour(juce::PopupMenu::textColourId, ink);
+        setColour(juce::PopupMenu::headerTextColourId, turq.darker(0.4f));
         setColour(juce::PopupMenu::highlightedBackgroundColourId, turq);
         setColour(juce::PopupMenu::highlightedTextColourId, juce::Colours::white);
         setColour(juce::TextButton::textColourOffId, ink);
@@ -295,7 +310,11 @@ public:
           vibrato(p.state, "vibrato", false), humanize(p.state, "humanize", true) {
         setLookAndFeel(&look);
         for (auto* k : { &retune, &formant, &vibrato, &humanize }) addAndMakeVisible(k);
-        for (int i = 0; i < p.getNumPrograms(); ++i) presetBox.addItem(p.getProgramName(i), i + 1);
+        static const char* groups[] = { "CLASSIC", "MODERN", "EXPERIMENTAL", "MALE" };
+        for (int i = 0; i < p.getNumPrograms(); ++i) {
+            if (i % 5 == 0) presetBox.addSectionHeading(groups[i / 5]);       // 5 presets por categoria
+            presetBox.addItem(p.getProgramName(i), i + 1);
+        }
         presetBox.setSelectedId(p.getCurrentProgram() + 1, juce::dontSendNotification);
         presetBox.onChange = [this] { proc.applyPreset(presetBox.getSelectedId() - 1); };
         if (auto* c = dynamic_cast<juce::AudioParameterChoice*>(p.state.getParameter("key"))) keyBox.addItemList(c->choices, 1);
