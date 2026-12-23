@@ -4,7 +4,9 @@
 
 namespace {
 // nome, transpose, retune, formant, synth, timbre, bright, humanize, consonant, vibrato  (tudo em unidades do painel)
-struct Preset { const char* name; float transpose, speed, formant, synth, timbre, bright, humanize, consonant, vibrato; };
+// os 6 ultimos sao os controles novos; nos presets antigos ficam no valor neutro (som classico)
+struct Preset { const char* name; float transpose, speed, formant, synth, timbre, bright, humanize, consonant, vibrato,
+                flex = 0, keepvib = 0, glide = 0, tension = 0, breath = 0, vibrate = 5.5f; };
 const Preset presets[] = {
     // CLASSIC
     { "Classic Vocaloid",   0, 15,  1,  85,   0,  35,  0,  50,  0 },
@@ -30,13 +32,20 @@ const Preset presets[] = {
     { "Vocaloid Bass",      0, 22, -7,  80,   0,  10,  5,  45, 10 },
     { "Male Idol",          0, 15, -2,  65, -40,  55, 10,  60, 30 },
     { "Digital Prince",     0, 30, -2,  55, -35,  15, 20,  40, 40 },
+    // NEW VOICES        tr spd  fm  syn  tim  bri  hum con  vib | flex keep glide ten  bre  vibHz
+    { "Soft Breath Diva",   0, 20,  3,  70, -40,  30, 10,  45, 20,   0, 30,  60, -50, 25, 5.5f },
+    { "Bright Idol",        0,  5,  4,  90, -10,  85,  0,  60, 30,   0,  0,  40,  40,  0, 6.0f },
+    { "Deep Synth Male",    0, 10, -7,  90,  20,  15,  5,  45, 10,   0,  0,  80,  20,  0, 5.0f },
+    { "Androgyne Glide",    0,  8,  1,  95,  40,  40,  0,  45, 15,   0,  0, 140,   0, 10, 5.5f },
+    { "Natural Singer",     0, 35,  1,  55,   0,  30, 40,  70,  0,  35, 80,   0,   0,  0, 5.5f },
 };
-const char* presetIds[] = { "transpose", "speed", "formant", "synth", "timbre", "bright", "humanize", "consonant", "vibrato" };
+const char* presetIds[] = { "transpose", "speed", "formant", "synth", "timbre", "bright", "humanize", "consonant", "vibrato",
+                            "flex", "keepvib", "glide", "tension", "breath", "vibrate" };
 
 juce::AudioProcessorValueTreeState::ParameterLayout layout() {
     juce::AudioProcessorValueTreeState::ParameterLayout l;
-    auto knob = [&l](const char* id, const char* name, float lo, float hi, float def) {
-        l.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID { id, 1 }, name,
+    auto knob = [&l](const char* id, const char* name, float lo, float hi, float def, int version = 1) {
+        l.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID { id, version }, name,
               juce::NormalisableRange<float>(lo, hi, 1.0f), def,
               juce::AudioParameterFloatAttributes().withStringFromValueFunction(
                   [](float v, int) { return juce::String(juce::roundToInt(v)); })));
@@ -58,6 +67,16 @@ juce::AudioProcessorValueTreeState::ParameterLayout layout() {
     knob("mix", "Mix", 0, 100, 100);
     knob("expression", "Expression", 0, 100, 70);
     knob("output", "Output (dB)", -24, 12, 0);
+    // controles novos (versao 2); em 0 o som fica como antes
+    knob("flex", "Flex Tune", 0, 100, 0, 2);
+    knob("keepvib", "Keep Natural Vibrato", 0, 100, 0, 2);
+    knob("glide", "Portamento (ms)", 0, 300, 0, 2);
+    knob("tension", "Tension", -100, 100, 0, 2);
+    knob("breath", "Breathiness", 0, 100, 0, 2);
+    l.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID { "vibrate", 2 }, "Vibrato Speed (Hz)",
+          juce::NormalisableRange<float>(3.0f, 8.0f, 0.1f), 5.5f,
+          juce::AudioParameterFloatAttributes().withStringFromValueFunction(
+              [](float v, int) { return juce::String(v, 1); })));
     return l;
 }
 }
@@ -95,6 +114,8 @@ public:
         p.expression = get("expression") / 100;
         p.consonant = get("consonant") / 100; p.mix = get("mix") / 100; p.outputDb = get("output");
         p.hold = get("hold") > 0.5f;
+        p.flex = get("flex") / 100; p.keepVibrato = get("keepvib") / 100; p.glide = get("glide");
+        p.tension = get("tension") / 100; p.breath = get("breath") / 100; p.vibRate = get("vibrate");
         const int channels = buffer.getNumChannels();
         float peakIn = 0, peakOut = 0;
         for (int i = 0; i < buffer.getNumSamples(); ++i) {
@@ -117,8 +138,9 @@ public:
     void applyPreset(int i) {
         program = i;
         const auto& s = presets[i];
-        const float v[] = { s.transpose, s.speed, s.formant, s.synth, s.timbre, s.bright, s.humanize, s.consonant, s.vibrato };
-        for (int k = 0; k < 9; ++k)
+        const float v[] = { s.transpose, s.speed, s.formant, s.synth, s.timbre, s.bright, s.humanize, s.consonant, s.vibrato,
+                            s.flex, s.keepvib, s.glide, s.tension, s.breath, s.vibrate };
+        for (int k = 0; k < 15; ++k)
             if (auto* param = state.getParameter(presetIds[k]))
                 param->setValueNotifyingHost(param->convertTo0to1(v[k]));
     }
@@ -277,9 +299,11 @@ struct Knob : juce::Slider {
 // painel da engrenagem: controles de timbre que nao aparecem na tela principal
 struct Settings : juce::Component {
     Settings(LoidTune& p) {
-        static const char* ids[] = { "expression", "synth", "timbre", "bright", "consonant", "transpose", "mix", "output" };
-        static const char* names[] = { "EXPRESSION", "SYNTHETIC", "TIMBRE", "BRIGHTNESS", "CONSONANT", "PITCH (st)", "MIX", "OUTPUT (dB)" };
-        for (int i = 0; i < 8; ++i) {
+        static const char* ids[] = { "expression", "synth", "timbre", "bright", "consonant", "transpose", "mix", "output",
+                                     "flex", "keepvib", "glide", "vibrate", "tension", "breath" };
+        static const char* names[] = { "EXPRESSION", "SYNTHETIC", "TIMBRE", "BRIGHTNESS", "CONSONANT", "PITCH (st)", "MIX", "OUTPUT (dB)",
+                                       "FLEX TUNE", "NATURAL VIB.", "PORTAMENTO", "VIB. SPEED", "TENSION", "BREATH" };
+        for (int i = 0; i < kRows; ++i) {
             auto& s = rows[i];
             s.slider.setSliderStyle(juce::Slider::LinearHorizontal);
             s.slider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 44, 20);
@@ -292,15 +316,16 @@ struct Settings : juce::Component {
             addAndMakeVisible(s.slider); addAndMakeVisible(s.label);
             s.att = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(p.state, ids[i], s.slider);
         }
-        setSize(340, 24 + 8 * 34);
+        setSize(360, 24 + kRows * 30);
     }
     void paint(juce::Graphics& g) override { g.fillAll(Colour(0xfff7f9fb)); }
     void resized() override {
         auto b = getLocalBounds().reduced(12);
-        for (auto& r : rows) { auto row = b.removeFromTop(34); r.label.setBounds(row.removeFromLeft(96)); r.slider.setBounds(row); }
+        for (auto& r : rows) { auto row = b.removeFromTop(30); r.label.setBounds(row.removeFromLeft(108)); r.slider.setBounds(row); }
     }
     struct Row { juce::Slider slider; juce::Label label; std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> att; };
-    Row rows[8];
+    static constexpr int kRows = 14;
+    Row rows[kRows];
 };
 }
 
@@ -312,7 +337,7 @@ public:
           vibrato(p.state, "vibrato", false), humanize(p.state, "humanize", true) {
         setLookAndFeel(&look);
         for (auto* k : { &retune, &formant, &vibrato, &humanize }) addAndMakeVisible(k);
-        static const char* groups[] = { "CLASSIC", "MODERN", "EXPERIMENTAL", "MALE" };
+        static const char* groups[] = { "CLASSIC", "MODERN", "EXPERIMENTAL", "MALE", "NEW VOICES" };
         for (int i = 0; i < p.getNumPrograms(); ++i) {
             if (i % 5 == 0) presetBox.addSectionHeading(groups[i / 5]);       // 5 presets por categoria
             presetBox.addItem(p.getProgramName(i), i + 1);
