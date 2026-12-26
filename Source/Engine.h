@@ -1,158 +1,334 @@
 // Loid-Tune: motor de audio (C++ puro, sem JUCE).
-// 1) PitchTracker mede o tom (sem pular de oitava).
-// 2) O tom e corrigido para a nota da escala (Retune, Flex, Humanize, vibrato, portamento).
-// 3) Um envelope espectral (Envelope.h) descreve o formato das vogais.
-// 4) As vogais sao reconstruidas com harmonicos sinteticos na nota certa: a "voz Vocaloid".
-//    Consoantes e respiros passam do original; ruido sintetico so quando a sua voz ja tem ar ou sussurro.
+// A voz que sai e toda ressintetizada, como num sintetizador de canto:
+//   1) PitchTracker mede o tom (sem pular de oitava);
+//   2) PitchCurve escolhe a nota e desenha a afinacao (Retune, Flex, Humanize, portamento, vibrato);
+//   3) Analyzer (metodo WORLD) mede o formato das vogais e o ar de cada faixa de frequencia;
+//   4) o timbre e moldado (formante, brilho, tensao, ar, quanto sintetico);
+//   5) Synthesizer canta de novo: um pulso por periodo na nota certa + ruido para o ar e as consoantes.
+// A sua voz original nao vaza: das consoantes so entram os agudos (acima de 2,5 kHz), para a letra ficar clara.
 #pragma once
-#include "Envelope.h"
-#include "FFT.h"
+#include "Analysis.h"
+#include "Biquad.h"
+#include "Notes.h"
+#include "Params.h"
+#include "PitchCurve.h"
 #include "PitchTracker.h"
-#include "Whisper.h"
+#include "Synthesis.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace loid {
 
-struct Params {
-    int key = 0, scale = 1, mask = -1;   // mask >= 0: notas permitidas (1 bit por nota, C = bit 0)
-    float transpose = 0, speed = 20, formant = 0, synth = 0.85f, timbre = 0, bright = 0.3f,
-          humanize = 0, consonant = 0.5f, vibrato = 0, mix = 1, outputDb = 0;
-    bool hold = false;                    // trava a nota atual
-    float expression = 0.7f;              // quanto sussurro/drive/falsete/yodel viram versoes sinteticas
-    // controles novos (no valor 0 o som fica como antes)
-    float flex = 0;                       // so corrige perto da nota (estilo Flex Tune)
-    float keepVibrato = 0;                // preserva o vibrato natural da sua voz
-    float glide = 0;                      // portamento entre notas, em milissegundos
-    float tension = 0;                    // -1 relaxada ... +1 tensa
-    float breath = 0;                     // ar sintetico intencional (como o BRE de um Vocaloid)
-    float vibRate = 5.5f;                 // velocidade do vibrato sintetico (Hz)
-};
-
-inline int makeMask(int key, int scale) {
-    static const int base[4] = { 0xFFF, 0xAB5, 0x5AD, 0x4A9 };   // cromatica, maior, menor, pentatonica menor
-    int r = 0;
-    for (int i = 0; i < 12; ++i) if ((base[scale & 3] >> i) & 1) r |= 1 << ((i + key) % 12);
-    return r;
-}
-inline float quantize(float midi, int mask) {
-    if ((mask & 0xFFF) == 0) return std::round(midi);
-    float best = std::round(midi), dist = 100.0f;
-    for (int n = (int)std::floor(midi) - 6; n <= (int)std::floor(midi) + 7; ++n)
-        if ((mask >> (((n % 12) + 12) % 12)) & 1 && std::abs(n - midi) < dist) { dist = std::abs(n - midi); best = (float)n; }
-    return best;
-}
-
 class Engine {
 public:
-    static constexpr int kMaxH = 80;
     Params p;
 
     void prepare(double sampleRate) {
         sr = sampleRate;
-        N = sr > 100000 ? 8192 : sr > 50000 ? 4096 : 2048;
-        hop = N / 16;
-        ring.assign(N, 0); hpRing.assign(N, 0); frame.assign(N, 0);
-        tracker.prepare(sr, N);
-        envelope.prepare(sr, N);
-        whisper.prepare(sr);
-        for (int h = 0; h < kMaxH; ++h) {                        // fases de Schroeder espalham os picos
-            const double ph = -kPi * h * (h + 1) / 40.0;
-            cosPh[h] = (float)std::cos(ph); sinPh[h] = (float)std::sin(ph);
-        }
-        auto coef = [this](double ms) { return (float)(1.0 - std::exp(-1.0 / (ms * 0.001 * sr))); };
-        vg = coef(6); airUp = coef(40); airDown = coef(15); gritCoef = coef(30);
-        whUp = coef(60); whDown = coef(12); limAtt = coef(0.5); limRel = coef(80);
-        lpk = (float)(1.0 - std::exp(-2 * kPi * 3500.0 / sr));
+        hop = std::max(16, (int)std::lround(sr * 0.004));            // um quadro a cada 4 ms
+        centre = (int)std::lround(sr * 0.008);                       // centro da janela de tom
+        delay = centre + (PitchTracker::kLag + PitchCurve::kLook) * hop;   // atraso da analise
+        lat = delay + hop + 8;                                       // cerca de 32 ms
+        maxCoast = (int)std::lround(0.12 * sr / hop);
+        analyzer.prepare(sr);
+        synth.prepare(analyzer.fftSize(), hop);
+        tracker.prepare(sr);
+        curve.prepare(hop / sr);
+        int size = 1; while (size < lat + (int)(0.1 * sr)) size <<= 1;
+        ring.assign(size, 0); hpRing.assign(size, 0); mask = size - 1;
+        bins = analyzer.fftSize() / 2 + 1;
+        for (auto* v : { &env, &ap, &lg, &prevLg, &sm, &periodic, &noise, &shifted, &apShifted }) v->assign(bins, 0.0f);
+        for (auto& f : frames) f.pulse.assign(synth.impulseLength(), 0.0f);
+        hp1.highpass(2500, sr, 0.5412); hp2.highpass(2500, sr, 1.3066);     // passa-altas de 4a ordem
+        limAtt = (float)(1.0 - std::exp(-1.0 / (0.0005 * sr)));
+        limRel = (float)(1.0 - std::exp(-1.0 / (0.08 * sr)));
         release = (float)std::exp(-1.0 / (0.08 * sr));
-        flipDecay = (float)std::exp(-1.0 / (0.012 * sr));
-        hp1.highpass(3500, sr, 0.5412); hp2.highpass(3500, sr, 1.3066);      // passa-altas de 4a ordem
         reset();
     }
 
     void reset() {
         std::fill(ring.begin(), ring.end(), 0.0f); std::fill(hpRing.begin(), hpRing.end(), 0.0f);
-        tracker.reset(); whisper.reset(); hp1.clear(); hp2.clear();
-        pos = count = hold = activeH = ampLeft = rampLeft = 0;
-        voiced = false; theta = subPhase = vibPhase = 0; outHz = hzNow = 110; hzRatio = 1;
-        note = heldNote = prevNote = -1; corr = smooth = settle = noteAge = 0; lastMidi = 0; f0 = 0; slow = 0; onsetAge = 0;
-        glidePos = glideVel = 0; hist[0] = hist[1] = hist[2] = 0;
-        voiceGain = air = airTarget = apGate = apTarget = vocLp = 0;
-        wh = whWant = whCount = 0; sinceVoiced = 10;
-        grit = gritTarget = falsetto = dynTension = flip = vibAmt = satPrev = 0; noisiness = 0; avgDb = -100;
+        tracker.reset(); curve.reset(); synth.reset(); hp1.clear(); hp2.clear();
+        for (auto& f : frames) { f.index = -1; f.voiced = false; f.natural = 0; }
+        for (auto& m : meta) m = Meta{};
+        for (int k = 0; k < bins; ++k) ap[k] = 1.0f;
+        now = 0; coasted = sung = 0; prevVoiced = prevShaped = pulsing = odd = false;
+        lastHz = 0; loudDb = avgDb = -100; dynamic = 0; phase = 0;
         inPeak = 0; limit = 1; lastDb = 1.0e9f; outGain = 1;
-        for (int h = 0; h < kMaxH; ++h) amp[h] = step[h] = target[h] = 0;
+        shownDet = 0; shownOut = 110; shownTarget = -1;
     }
 
-    int latency() const { return N / 2; }
-    float detectedHz() const { return voiced ? f0 : 0.0f; }
-    float outputHz() const { return (float)outHz; }
-    float targetNote() const { return note < 0 ? -1.0f : note + p.transpose; }
+    int latency() const { return lat; }
+    float detectedHz() const { return shownDet; }
+    float outputHz() const { return shownOut; }
+    float targetNote() const { return shownTarget; }
 
     float process(float in) {
-        if (!std::isfinite(in)) in = 0;                          // protege contra lixo vindo do host
-        ring[pos] = in;
-        hpRing[pos] = hp2.run(hp1.run(in));
-        const int d = (pos + N - N / 2) % N;                     // original atrasado, alinhado com a analise
-        const float dry = ring[d], dryHp = hpRing[d];
-        pos = (pos + 1) % N;
-        if (++count >= hop) { count = 0; analyse(); }
+        if (!std::isfinite(in)) in = 0;                             // protege contra lixo vindo do host
+        in = std::max(-8.0f, std::min(8.0f, in));
+        ring[now & mask] = in;
+        hpRing[now & mask] = hp2.run(hp1.run(in));
+        tracker.push(in);
+        if (now % hop == 0) analyse();
+        const int64_t t = now - lat;                                // o que sai agora
+        float dry = 0, wet = 0;
+        if (t >= 0) { dry = ring[t & mask]; wet = render(t); }
+        ++now;
+        return output(dry, in, wet);
+    }
 
-        const float ex = p.expression;
-        voiceGain += ((voiced ? 1.0f : 0.0f) - voiceGain) * vg;
-        const float airT = voiced ? airTarget : 0.0f;
-        air += (airT - air) * (airT > air ? airUp : airDown);   // 0 = voz limpa, 1 = soprosa/rouca
-        apGate += (apTarget - apGate) * vg;
-        grit += (gritTarget * ex - grit) * gritCoef;
+private:
+    static constexpr int kFrames = 8, kMeta = 16;
 
-        if (rampLeft > 0) { hzNow *= hzRatio; --rampLeft; }      // tom muda suavemente entre quadros
-        vibAmt = voiced ? std::min(1.0f, vibAmt + (noteAge > 0.15f ? (float)(1.0 / (0.25 * sr)) : 0.0f)) : 0.0f;
-        vibPhase += 2 * kPi * p.vibRate / sr; if (vibPhase > 2 * kPi) vibPhase -= 2 * kPi;
-        const double hz = p.vibrato > 0 ? hzNow * std::exp2(p.vibrato * 0.5 * vibAmt * std::sin(vibPhase) / 12.0) : hzNow;
-        theta += 2 * kPi * hz / sr; if (theta > 2 * kPi) theta -= 2 * kPi;
+    struct Voice {                       // um quadro pronto para cantar
+        std::vector<float> pulse;        // resposta ao impulso da parte periodica
+        int64_t index = -1;
+        bool voiced = false;
+        float f0 = 0, detHz = 0, target = -1;
+        float second = 0;                // pulso no meio do periodo (timbre par/impar)
+        float grit = 0;                  // alterna a forca dos pulsos (drive / growl)
+        float natural = 0;               // quanto do agudo original entra (consoantes)
+    };
+    struct Meta { float db = -100, hfr = 0, sub = 0; };
 
-        float synth = 0;
-        if (activeH > 0) {                                       // soma dos harmonicos (seno por recorrencia)
-            const float c1 = (float)std::cos(theta), s1 = (float)std::sin(theta);
-            float c = c1, s = s1;
-            for (int h = 0; h < activeH; ++h) {
-                amp[h] += step[h];
-                synth += amp[h] * (s * cosPh[h] + c * sinPh[h]);
-                const float cn = c * c1 - s * s1; s = s * c1 + c * s1; c = cn;
+    static float clamp01(float v) { return std::max(0.0f, std::min(1.0f, v)); }
+    static float hzOf(float midi) { return 440.0f * std::exp2((midi - 69.0f) / 12.0f); }
+
+    void analyse() {
+        const int64_t j = now / hop;
+        const Signal sig { ring.data(), mask, now };
+
+        // 1) tom (resultado do quadro kLag atras)
+        PitchFrame pf = tracker.process(centre);
+        const int64_t tp = now - centre - (int64_t)PitchTracker::kLag * hop;
+        double e = 0, eh = 0;
+        for (int64_t i = tp - 2 * hop; i < tp + 2 * hop; ++i) {
+            const float x = sig(i), h = (i >= 0 && i <= now) ? hpRing[i & mask] : 0.0f;
+            e += x * x; eh += h * h;
+        }
+        Meta& m = meta[j % kMeta];
+        m.db = 10.0f * std::log10((float)(e / (4 * hop)) + 1.0e-12f);
+        m.hfr = (float)(eh / (e + 1.0e-12));
+
+        // 2) num trecho dificil (grito, drive, muito ar) segura o tom em vez de perder o efeito
+        bool voiced = pf.voiced && pf.hz > 0 && m.db > -62.0f, coast = false;
+        if (voiced) { lastHz = pf.hz; coasted = 0; ++sung; loudDb = std::max(loudDb - 0.02f, m.db); }
+        else if (sung >= 10 && coasted < maxCoast && m.db > -50.0f && m.db > loudDb - 18.0f && m.hfr < 0.2f) {
+            voiced = coast = true; ++coasted;
+        } else sung = 0;
+        m.sub = voiced && !coast ? pf.subharmonic : 0.0f;
+
+        // 3) afinacao (resultado de kLook quadros atras)
+        const CurveOutput c = curve.push({ voiced, coast, voiced ? 69.0f + 12.0f * std::log2(lastHz / 440.0f) : 0.0f }, p);
+        const int64_t idx = j - PitchTracker::kLag - PitchCurve::kLook;
+        if (idx >= 0) build(idx, c, meta[(j - PitchCurve::kLook) % kMeta], sig);
+    }
+
+    // 4) formato das vogais e ar, moldados, e o pulso do quadro
+    void build(int64_t idx, const CurveOutput& c, const Meta& m, const Signal& sig) {
+        const int64_t t = idx * hop - centre;
+        Voice& v = frames[idx % kFrames];
+        v.index = idx;
+        v.voiced = c.voiced;
+        v.target = c.target;
+        const float f0 = c.voiced ? hzOf(c.in) : 0.0f;
+        v.detHz = f0;
+        v.f0 = c.voiced ? std::max(20.0f, std::min(hzOf(c.out), (float)(0.2 * sr))) : 0.0f;
+
+        analyzer.envelope(sig, t, f0, env.data());
+        if (c.voiced && (!prevVoiced || (idx & 1) == 0)) {
+            const int64_t ta = std::min(t, now - (int64_t)std::ceil(2.3 * sr / f0));   // o D4C olha adiante
+            float db[Analyzer::kMaxBands + 2];
+            analyzer.aperiodicity(sig, ta, f0, db);
+            const int nb = analyzer.numBands();
+            const double df = sr / (2.0 * (bins - 1));
+            for (int k = 0; k < bins; ++k) {
+                const double f = k * df;
+                const int band = std::min(nb, (int)(f / 3000.0));
+                const double lo = band * 3000.0, hi = band == nb ? sr / 2 : lo + 3000.0;
+                const double x = clamp01((float)((f - lo) / (hi - lo)));
+                ap[k] = std::pow(10.0f, (float)(db[band] + (db[band + 1] - db[band]) * x) / 20.0f);
             }
-            if (ampLeft > 0 && --ampLeft == 0) for (int h = 0; h < activeH; ++h) step[h] = 0;
         }
 
-        // drive/growl: sub-tom uma oitava abaixo + saturacao leve (como o GWL de um banco de voz)
-        subPhase += kPi * hz / sr; if (subPhase > 2 * kPi) subPhase -= 2 * kPi;
-        if (grit <= 0.001f) satPrev = synth * 6.0f;               // parado: so guarda a amostra (poupa CPU)
-        else {
-            const float sat = saturate(synth * 6.0f) / 3.0f;
-            synth *= 1.0f + 0.8f * grit * (float)std::sin(subPhase);
-            synth += (sat - synth) * 0.5f * grit;
+        // volume: energia de um numero inteiro de periodos ao redor de t (o ataque nao vaza antes nem o fim sobra)
+        const double period = c.voiced ? sr / f0 : sr * 0.004;
+        const int len = (int)std::lround(period * std::max(1.0, std::ceil(sr * 0.004 / period)));
+        double e = 0;
+        for (int i = -len / 2; i < len - len / 2; ++i) { const float x = sig(t + i); e += x * x; }
+        shape(v, c, m, f0, (float)(e / len));
+
+        if (c.voiced) synth.pulseResponse(periodic.data(), v.pulse.data());
+        if (t - hop >= 0) synth.addNoise(noise.data(), t - hop);
+        prevVoiced = c.voiced;
+    }
+
+    void shape(Voice& v, const CurveOutput& c, const Meta& m, float f0, float power) {
+        const int H = bins - 1;
+        const double df = sr / (2.0 * H);
+        const bool voiced = c.voiced;
+        const float synthetic = clamp01(p.synth);
+
+        // formante/genero: desloca o formato das vogais (e o ar) no eixo das frequencias
+        const float ratio = std::pow(2.0f, p.formant / 12.0f);
+        for (int k = 0; k < bins; ++k) {
+            const float at = std::min((float)H - 0.001f, k / ratio);
+            const int i = (int)at; const float fr = at - i;
+            shifted[k] = env[i] + (env[i + 1] - env[i]) * fr;
+            apShifted[k] = ap[i] + (ap[i + 1] - ap[i]) * fr;
+            lg[k] = std::log(shifted[k] + 1.0e-20f);
         }
-        synth *= 1.0f - 0.7f * ex * flip;                        // yodel/virada de registro
-        flip *= flipDecay;
+        // mais sintetico = vogais mais firmes, sem borrar quando o som muda de verdade
+        if (voiced && prevShaped) {
+            const int top = std::min(H, (int)(5000.0 / df));
+            float diff = 0;
+            for (int k = 1; k <= top; ++k) diff += std::abs(lg[k] - prevLg[k]);
+            const float a = 0.5f * synthetic * clamp01(1.0f - diff / std::max(1, top) / 0.7f);
+            for (int k = 0; k < bins; ++k) lg[k] += (prevLg[k] - lg[k]) * a;
+        }
+        for (int k = 0; k < bins; ++k) prevLg[k] = lg[k];
+        prevShaped = voiced;
+        // abaixo da fundamental nao existe harmonico: reta ali, para a fase minima ficar estavel
+        if (voiced) {
+            const int k0 = std::min(H, (int)(0.9 * v.f0 / df) + 1);
+            for (int k = 0; k < k0; ++k) lg[k] = lg[k0];
+        }
 
-        // ar: so o que a sua voz ja tem (soprosa ou falsete com ar), mais o controle Breath
-        const float breath = std::min(1.0f, air + 0.45f * falsetto * ex * noisiness);
-        const bool needNoise = breath > 1.0e-4f || p.breath > 0 || wh > 1.0e-4f || whWant > 0;
-        const float voc = whisper.process(dry, p.formant, p.bright, p.synth, needNoise);
-        vocLp += (voc - vocLp) * lpk;
-        const float noiseHi = voc - vocLp;
-        // consoantes: so os agudos com cara de chiado (nao os harmonicos da sua voz no tom antigo)
-        const float residual = dryHp * (0.35f * p.consonant * apGate + 0.55f * air * (1 - ex));
-        const float vowel = synth + residual + noiseHi * (0.7f * breath * ex + 0.35f * p.breath);
+        // vogais mais "desenhadas": realca picos e vales em torno da media local
+        if (voiced && synthetic > 0) {
+            const int w = std::max(2, (int)(300.0 / df));
+            double run = 0;
+            for (int k = -w; k <= w; ++k) run += lg[std::min(H, std::abs(k))];
+            for (int k = 0; k < bins; ++k) {
+                sm[k] = (float)(run / (2 * w + 1));
+                run += lg[std::min(H, k + w + 1)] - lg[std::abs(k - w) > H ? H : std::abs(k - w)];
+            }
+            for (int k = 0; k < bins; ++k) lg[k] = sm[k] + (1.0f + 0.3f * synthetic) * (lg[k] - sm[k]);
+        }
 
-        // sussurro -> sussurro sintetico (so quando voce esta mesmo sussurrando)
-        wh += (whWant - wh) * (whWant > wh ? whUp : whDown);
-        const float natural = dry * (0.8f + 0.5f * p.consonant);
-        const float unvoiced = natural + (voc * 0.82f - natural) * wh * std::min(1.0f, 1.5f * ex) * (0.6f + 0.4f * p.synth);
-        const float wet = voiceGain * vowel + (1 - voiceGain) * unvoiced;
+        // grito/emocao: cantando mais forte que o normal, o timbre abre
+        if (voiced) {
+            if (avgDb < -90) avgDb = m.db; else avgDb += (m.db - avgDb) * (float)(1.0 - std::exp(-hop / (2.0 * sr)));
+        }
+        const float loud = voiced ? clamp01((m.db - avgDb - 2.0f) / 8.0f) : 0.0f;
+        dynamic += (loud - dynamic) * 0.15f;
+        const float bright = std::min(1.3f, p.bright + 0.6f * dynamic * p.expression);
+        // tensao como no renderizador do OpenUtau: fundamental contra harmonicos ate ~5 kHz
+        const float tens = std::max(-1.0f, std::min(1.0f, p.tension));
+        const float s0 = -1.5f * tens, s1 = tens < 0 ? 4.0f * tens : 2.0f * tens;
+        for (int k = 0; k < bins; ++k) {
+            const float f = (float)(k * df);
+            float g = 1.2f * bright * std::log(std::max(1.0f, std::min(8.0f, f / 800.0f)));
+            if (voiced && tens != 0) {
+                float t;
+                if (f <= f0) t = s0;
+                else if (f < 4 * f0) t = s0 + (s1 - s0) * (f - f0) / (3 * f0);
+                else if (f < 5400) t = s1;
+                else t = s1 * std::max(0.0f, (7500 - f) / 2100);
+                g += t;
+            }
+            lg[k] += g;
+        }
 
-        // limitador suave: a saida nao passa muito do volume da entrada.
-        // Olha tambem a amostra mais nova (que so vai sair daqui a pouco), para nao esmagar o ataque.
+        // piso inaudivel (-70 dB): sem ele, o que oscila la no fundo mexe na fase (e na afinacao)
+        float top = lg[0];
+        for (int k = 1; k < bins; ++k) top = std::max(top, lg[k]);
+        const float floorPower = std::exp(top - 16.1f);
+        for (int k = 0; k < bins; ++k) lg[k] = std::log(std::exp(lg[k]) + floorPower);
+
+        // ar: o natural da voz (menos quando mais sintetico) + o controle Breathiness
+        const float apScale = 1.0f - synthetic * (0.65f - 0.35f * clamp01(p.expression));
+        const float breath = clamp01(p.breath);
+        const float tim = std::max(-1.0f, std::min(1.0f, p.timbre));
+        v.second = voiced ? -tim * (tim > 0 ? 0.7f : 0.5f) : 0.0f;
+        for (int k = 0; k < bins; ++k) {
+            const float f = (float)(k * df);
+            float a = voiced ? apShifted[k] * apScale : 1.0f;
+            if (voiced && breath > 0) {
+                const float x = clamp01(f / 4000.0f), b = breath * (0.15f + 0.85f * x * x * (3 - 2 * x));
+                a = std::sqrt(a * a + (1 - a * a) * b * b);
+            }
+            apShifted[k] = a;
+            shifted[k] = std::exp(lg[k]);
+        }
+
+        // o timbre muda, o volume nao: iguala a energia do trecho original. A parte periodica so soa nos
+        // harmonicos da nota, entao a conta usa exatamente esses pontos.
+        double pp = 0, pn = 0;
+        for (int k = 0; k < bins; ++k)
+            pn += (k == 0 || k == H ? 1.0 : 2.0) * shifted[k] * apShifted[k] * apShifted[k];
+        pn /= 2 * H;
+        if (voiced) {
+            const double step = v.f0 / df;
+            int harmonic = 1;
+            for (double at = step; at < H; at += step, ++harmonic) {
+                const int i = (int)at; const float fr = (float)(at - i);
+                const float x0 = shifted[i] * (1 - apShifted[i] * apShifted[i]);
+                const float x1 = shifted[i + 1] * (1 - apShifted[i + 1] * apShifted[i + 1]);
+                const float w = 1.0f + v.second * (harmonic & 1 ? -1.0f : 1.0f);
+                pp += (x0 + (x1 - x0) * fr) * w * w;
+            }
+            pp *= 2.0 * v.f0 / sr;
+        }
+        float gain = (float)std::min(16.0, power / std::max(1.0e-20, pp + pn));
+        if (m.db < -70.0f) gain = 0;
+
+        // consoantes: os agudos originais substituem a sintese acima de 2,5 kHz
+        v.natural = clamp01(p.consonant) * 0.95f * (voiced ? 0.7f * clamp01((m.hfr - 0.3f) * 2.5f)
+                                                           : clamp01(0.3f + 3.0f * m.hfr));
+        const float keepOut = v.natural * v.natural;
+        v.grit = voiced ? clamp01(p.expression) * clamp01((m.sub - 0.25f) / 0.35f) : 0.0f;
+        for (int k = 0; k < bins; ++k) {
+            const float f = (float)(k * df), a = apShifted[k];
+            const float r = f / 2500.0f, r4 = r * r * r * r, hpShape = r4 * r4 / (1 + r4 * r4);
+            const float total = shifted[k] * gain * (1.0f - keepOut * hpShape);
+            periodic[k] = voiced ? total * (1.0f - a * a) : 0.0f;
+            float nz = 1.0f;
+            if (f < 70.0f) { const float x = f / 70.0f; nz = x * x * x * x; }
+            noise[k] = total * a * a * nz;
+        }
+    }
+
+    // 5) sintese do que sai agora
+    float render(int64_t t) {
+        const int64_t c = (t + centre) / hop;
+        const float frac = (float)((t + centre) - c * hop) / hop;
+        const Voice& a = frames[c % kFrames];
+        const Voice& b = frames[(c + 1) % kFrames];
+        const bool ha = a.index == c, hb = b.index == c + 1;
+        const bool va = ha && a.voiced, vb = hb && b.voiced;
+        if (va || vb) {
+            const float f0 = va && vb ? a.f0 * std::pow(b.f0 / a.f0, frac) : va ? a.f0 : b.f0;
+            if (!pulsing) { phase = 1.0; pulsing = true; odd = false; }
+            const double inc = f0 / sr;
+            phase += inc;
+            if (phase >= 1.0) {
+                phase -= std::floor(phase);
+                const double when = t + 1.0 - phase / inc;          // instante exato do pulso
+                const float grit = va ? a.grit : b.grit;
+                const float g = std::sqrt((float)(sr / f0)) * (odd ? 1.0f - 0.5f * grit : 1.0f + 0.5f * grit);
+                odd = !odd;
+                const float* ia = va ? a.pulse.data() : nullptr;
+                const float* ib = vb ? b.pulse.data() : nullptr;
+                synth.addPulse(ia, ib, frac, when, g);
+                const float second = va ? a.second : b.second;
+                if (std::abs(second) > 0.01f) synth.addPulse(ia, ib, frac, when + 0.5 * sr / f0, g * second);
+            }
+        } else pulsing = false;
+        if (ha) {
+            const Voice& s = hb && frac > 0.5f ? b : a;
+            shownDet = s.voiced ? s.detHz : 0.0f;
+            shownTarget = s.voiced ? s.target : -1.0f;
+            if (s.voiced) shownOut = s.f0;
+        }
+        const float na = ha ? a.natural : 0.0f, nb = hb ? b.natural : na;
+        return synth.read(t) + hpRing[t & mask] * (na + (nb - na) * frac);
+    }
+
+    // mistura, saida e um limitador suave (a saida nao passa muito do volume da entrada)
+    float output(float dry, float in, float wet) {
         inPeak = std::max({ std::abs(dry), std::abs(in), inPeak * release });
         const float ceiling = std::min(0.98f, inPeak * 1.6f + 0.001f);
         const float need = ceiling / std::max(std::abs(wet), ceiling);
@@ -162,185 +338,20 @@ public:
         return (dry + (limited - dry) * p.mix) * outGain;
     }
 
-private:
-    static float clamp01(float x) { return std::max(0.0f, std::min(1.0f, x)); }
-
-    // tanh com antialiasing (ADAA), para o drive nao criar ruido digital
-    float saturate(float x) {
-        auto lnCosh = [](float v) { const float a = std::abs(v); return a + std::log1p(std::exp(-2 * a)) - 0.69314718f; };
-        const float y = std::abs(x - satPrev) > 1.0e-3f ? (lnCosh(x) - lnCosh(satPrev)) / (x - satPrev)
-                                                        : std::tanh(0.5f * (x + satPrev));
-        satPrev = x;
-        return y;
-    }
-
-    void analyse() {
-        const int centerBack = N / 2 - (PitchTracker::kLag + 1) * hop;   // detector atrasa kLag, mediana mais 1
-        const PitchFrame pf = tracker.process(ring, pos, centerBack);
-        for (int i = 0; i < N; ++i) frame[i] = ring[(pos + i) % N];      // do mais antigo ao mais novo
-
-        // volume e proporcao de agudos ao redor do ponto que esta saindo agora (indice N/2)
-        float e = 0, eh = 0;
-        for (int i = N / 2 - N / 8; i < N / 2 + N / 8; ++i) { const float h = hpRing[(pos + i) % N]; eh += h * h; e += frame[i] * frame[i]; }
-        const float level = 10.0f * std::log10(e / (N / 4) + 1.0e-12f);
-        const float hfRatio = eh / (e + 1.0e-12f);
-        apTarget = clamp01((hfRatio - 0.06f) / 0.2f);
-        const float hopSec = (float)(hop / sr);
-
-        const bool was = voiced;
-        // no ataque, so comeca quando o som chegou de fato ao ponto que esta saindo (nao antes)
-        bool started = was;
-        if (!was && pf.voiced) {
-            float now = 0, next = 0;
-            for (int i = N / 2 - hop; i < N / 2 + hop; ++i) now += frame[i] * frame[i];
-            for (int i = N / 2 + hop; i < N / 2 + 5 * hop; ++i) next += frame[i] * frame[i];
-            started = now / (2 * hop) > 0.2f * next / (4 * hop);
-        }
-        if (pf.voiced && pf.hz > 0 && started) { voiced = true; hold = 4; }
-        else if (was && hold > 0) { --hold; return; }                    // aguenta falhas curtas
-        else {
-            voiced = false; f0 = 0; note = -1; gritTarget = falsetto = 0; glidePos = glideVel = 0;
-            sinceVoiced += hopSec;
-            // respiro ou fim de nota logo depois de cantar fica natural; sussurro de verdade dura
-            const bool breathOrTail = sinceVoiced < 1.5f && level < avgDb - 15.0f;
-            const bool whisperNow = pf.aperiodicity > 0.45f && level > -45.0f && !breathOrTail && whisper.looksLikeWhisper();
-            whCount = whisperNow ? std::min(0.3f, whCount + hopSec) : std::max(0.0f, whCount - 2 * hopSec);
-            whWant = whCount > 0.12f ? 1.0f : 0.0f;
-            return;
-        }
-        sinceVoiced = 0; whCount = whWant = 0;
-        if (pf.voiced) {                                                  // ar/soprosidade desta voz
-            noisiness = clamp01((pf.aperiodicity - 0.12f) / 0.25f) * clamp01((hfRatio - 0.01f) / 0.05f);
-            airTarget = (0.9f - 0.6f * p.synth) * noisiness;
-        }
-
-        float midi = pf.voiced ? 69 + 12 * std::log2(pf.hz / 440.0f) : hist[2];
-        const bool jumped = was && std::abs(midi - hist[2]) > 3.5f;
-        if (!was || jumped) hist[0] = hist[1] = hist[2] = midi;
-        hist[0] = hist[1]; hist[1] = hist[2]; hist[2] = midi;
-        midi = std::max(std::min(hist[0], hist[1]), std::min(std::max(hist[0], hist[1]), hist[2]));   // mediana de 3
-        f0 = 440.0f * std::pow(2.0f, (midi - 69) / 12.0f);
-
-        // nota alvo, com histerese para nao ficar trocando entre duas notas
-        const int mask = p.mask >= 0 ? p.mask : makeMask(p.key, p.scale);
-        if (!was || jumped || std::abs(midi - smooth) > 1.5f) smooth = midi;
-        else smooth += (midi - smooth) * (float)(1.0 - std::exp(-hop / (0.09 * sr)));
-        onsetAge = was ? onsetAge + hopSec : 0.0f;
-        if (onsetAge < 0.04f) smooth = midi;                             // ataque: nota ainda livre
-        const float q = quantize(smooth, mask);
-        if (note < 0 || onsetAge < 0.04f || ((mask >> (((int)std::lround(note) % 12 + 12) % 12)) & 1) == 0
-            || (q != note && std::abs(smooth - note) > std::abs(smooth - q) + 0.5f)) note = q;
-        // ...mas se a voz pousou numa nota nova e ficou 60 ms nela, troca logo
-        const float near = quantize(midi, mask);
-        if (near != note && std::abs(midi - near) < 0.2f) { settle += hopSec; if (settle > 0.06f) { note = near; smooth = midi; } }
-        else settle = 0;
-        if (p.hold) { if (heldNote < 0) heldNote = note; note = heldNote; } else heldNote = -1;
-
-        const bool newNote = !was || note != prevNote;
-        if (newNote) {
-            if (was && p.glide > 0.5f) glidePos += prevNote - note;       // comeca na nota antiga e desliza
-            noteAge = 0; vibAmt = 0; slow = midi;
-        } else noteAge += hopSec;
-        prevNote = note;
-
-        // portamento de 2a ordem, levemente sub-amortecido (transicao tipica de cantor virtual)
-        if (p.glide > 0.5f) {
-            const float w = 5.0f / (p.glide * 0.001f), dt = hopSec / 4;
-            for (int i = 0; i < 4; ++i) { glideVel += (-w * w * glidePos - 2 * 0.8f * w * glideVel) * dt; glidePos += glideVel * dt; }
-        } else glidePos = glideVel = 0;
-
-        // correcao = (onde deve ficar) - (onde esta), suavizada. Retune 0 = trava na nota.
-        slow += (midi - slow) * (float)(1.0 - std::exp(-hop / (0.12 * sr)));    // tom sem o vibrato
-        float fix = note + glidePos - midi + p.keepVibrato * (midi - slow);
-        if (p.flex > 0) {                                                        // longe da nota, corrige menos
-            const float th = 1.1f - p.flex;
-            fix *= clamp01((th + 0.3f - std::abs(note - slow)) / 0.3f);
-        }
-        const float desired = fix + p.transpose;
-        const double tau = p.speed / 3.0 * 0.001 * (1.0 + p.humanize * 10.0 * std::min(1.0f, noteAge / 0.5f));
-        const bool leap = was && lastMidi > 0 && std::abs(midi - lastMidi) > 3.5f;    // virada de yodel
-        lastMidi = midi;
-        if (leap) flip = 1.0f;
-        if (!was || leap || p.speed <= 0.5f) corr = desired;
-        else corr += (desired - corr) * (float)(1.0 - std::exp(-hop / (tau * sr)));
-
-        outHz = 440.0 * std::pow(2.0, (midi + corr - 69) / 12.0);
-        if (!was || jumped) { hzNow = outHz; rampLeft = 0; }
-        else { hzRatio = std::pow(outHz / hzNow, 1.0 / hop); rampLeft = hop; }
-
-        // drive: so em nota ja firme com sub-tom claro
-        gritTarget = pf.voiced && noteAge > 0.1f ? pf.subharmonic : 0.0f;
-        buildVowel(was);
-    }
-
-    // envelope das vogais -> volume de cada harmonico sintetico
-    void buildVowel(bool was) {
-        const float scaleSr = (float)(sr / 44100.0);
-        const float lifter = std::max(16.0f * scaleSr, std::min(120.0f * scaleSr, (float)(sr / f0) * 0.6f * (1.0f - 0.35f * p.synth)));
-        envelope.compute(frame.data(), N, N / 2, f0, lifter);
-        // nos primeiros 30 ms mede o volume um ciclo a frente, para o ataque nao sair fraco
-        const int ahead = onsetAge < 0.03f ? std::min(N / 4, (int)(sr / f0)) : 0;
-        const float pw = envelope.energy(frame.data(), N, N / 2 + ahead, f0);
-        // grito/emocao: bem mais forte que o seu normal = timbre mais aberto e brilhante
-        const float db = 10.0f * std::log10(pw + 1.0e-9f);
-        if (avgDb < -90) avgDb = db; else avgDb += (db - avgDb) * (float)(1.0 - std::exp(-hop / (2.0 * sr)));
-        dynTension += (clamp01((db - avgDb - 2.0f) / 8.0f) - dynTension) * 0.1f;
-        const float brightNow = std::min(1.2f, p.bright + 0.6f * dynTension * p.expression);
-
-        const double ratio = std::pow(2.0, p.formant / 12.0);
-        const int used = std::max(0, std::min(kMaxH, (int)(std::min(16000.0, sr * 0.45) / outHz)));
-        float a[kMaxH] = {}, amax = 1e-9f, ss = 0;
-        for (int h = 0; h < used; ++h) { a[h] = envelope.at((h + 1) * outHz / ratio); amax = std::max(amax, a[h]); }
-        // falsete: tom alto em que quase so a fundamental soa
-        float upper = 0;
-        for (int h = 1; h < used; ++h) upper += a[h] * a[h];
-        const bool head = f0 > 300.0f && upper < 0.35f * a[0] * a[0];
-        falsetto += ((head ? 1.0f : 0.0f) - falsetto) * 0.08f;
-
-        const float ten = p.tension;
-        for (int h = 0; h < used; ++h) {
-            const double freq = (h + 1) * outHz;
-            float v = amax * std::pow(a[h] / amax, 1.0f + 0.3f * p.synth);       // vogais mais "desenhadas"
-            v *= std::pow((float)std::max(1.0, std::min(8.0, freq / 800.0)), 0.6f * brightNow);
-            v *= (h % 2 == 1) ? 1.0f - 0.7f * std::max(0.0f, p.timbre) : 1.0f + 0.5f * std::min(0.0f, p.timbre);
-            if (ten != 0) {                                                       // tensao: inclinacao do timbre
-                v *= std::pow((float)std::max(0.5, std::min(8.0, freq / 1000.0)), 0.6f * ten);
-                const float x = (float)((freq - 3000.0) / 900.0);
-                if (ten > 0) v *= 1.0f + 1.0f * ten * std::exp(-x * x);            // "formante do cantor"
-                else if (h == 0) v *= 1.0f - 0.8f * ten;                           // voz relaxada: mais fundamental
-            }
-            a[h] = v; ss += v * v;
-        }
-        const float scale = ss > 0 ? std::sqrt(2.0f * pw / ss) : 0.0f;           // mantem a energia da voz original
-        const float follow = was ? 1.0f - std::sqrt(0.3f + 0.3f * p.synth) : 1.0f;   // vogais estaveis
-        activeH = 0;
-        for (int h = 0; h < kMaxH; ++h) {
-            target[h] += ((h < used ? a[h] * scale : 0.0f) - target[h]) * follow;
-            if (target[h] < 1.0e-7f) target[h] = 0;
-            if (!was) amp[h] = 0;
-            if (amp[h] != 0 && std::abs(amp[h]) < 1.0e-7f) amp[h] = 0;
-            step[h] = (target[h] - amp[h]) / hop;                                  // rampa sem degraus
-            if (amp[h] != 0 || target[h] != 0) activeH = h + 1;
-        }
-        ampLeft = hop;
-    }
-
-    double sr = 44100, theta = 0, subPhase = 0, vibPhase = 0, outHz = 110, hzNow = 110, hzRatio = 1;
-    int N = 2048, hop = 128, pos = 0, count = 0, hold = 0, activeH = 0, ampLeft = 0, rampLeft = 0;
-    bool voiced = false;
+    double sr = 44100, phase = 0;
+    int hop = 176, centre = 353, delay = 1233, lat = 1417, bins = 1025, maxCoast = 30, coasted = 0, sung = 0;
+    int64_t now = 0, mask = 0;
+    bool prevVoiced = false, prevShaped = false, pulsing = false, odd = false;
+    float lastHz = 0, loudDb = -100, avgDb = -100, dynamic = 0;
+    float inPeak = 0, limit = 1, lastDb = 1.0e9f, outGain = 1, limAtt = 0, limRel = 0, release = 0;
+    float shownDet = 0, shownOut = 110, shownTarget = -1;
+    Analyzer analyzer;
+    Synthesizer synth;
     PitchTracker tracker;
-    Envelope envelope;
-    Whisper whisper;
+    PitchCurve curve;
     Biquad hp1, hp2;
-    std::vector<float> ring, hpRing, frame;
-    float amp[kMaxH] = {}, step[kMaxH] = {}, target[kMaxH] = {}, cosPh[kMaxH] = {}, sinPh[kMaxH] = {};
-    float hist[3] = {}, f0 = 0, note = -1, heldNote = -1, prevNote = -1, corr = 0, smooth = 0, settle = 0, noteAge = 0,
-          lastMidi = 0, slow = 0, glidePos = 0, glideVel = 0, onsetAge = 0;
-    float voiceGain = 0, air = 0, airTarget = 0, noisiness = 0, apGate = 0, apTarget = 0, vocLp = 0,
-          wh = 0, whWant = 0, whCount = 0, sinceVoiced = 10, grit = 0, gritTarget = 0, satPrev = 0,
-          falsetto = 0, dynTension = 0, flip = 0, vibAmt = 0, avgDb = -100,
-          inPeak = 0, limit = 1, lastDb = 1.0e9f, outGain = 1;
-    float vg = 0, airUp = 0, airDown = 0, gritCoef = 0, whUp = 0, whDown = 0, limAtt = 0, limRel = 0,
-          lpk = 0, release = 0, flipDecay = 0;
+    Voice frames[kFrames];
+    Meta meta[kMeta];
+    std::vector<float> ring, hpRing, env, ap, lg, prevLg, sm, periodic, noise, shifted, apShifted;
 };
 } // namespace loid

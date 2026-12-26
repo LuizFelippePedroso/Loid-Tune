@@ -1,46 +1,11 @@
 // Loid-Tune: ligacao entre o motor de audio e a DAW (JUCE) + interface.
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Engine.h"
+#include "Presets.h"
 
 namespace {
-// nome, transpose, retune, formant, synth, timbre, bright, humanize, consonant, vibrato  (tudo em unidades do painel)
-// os 6 ultimos sao os controles novos; nos presets antigos ficam no valor neutro (som classico)
-struct Preset { const char* name; float transpose, speed, formant, synth, timbre, bright, humanize, consonant, vibrato,
-                flex = 0, keepvib = 0, glide = 0, tension = 0, breath = 0, vibrate = 5.5f; };
-const Preset presets[] = {
-    // CLASSIC
-    { "Classic Vocaloid",   0, 15,  1,  85,   0,  35,  0,  50,  0 },
-    { "Anime Idol",         0, 15,  4,  80, -30,  75,  5,  65, 35 },
-    { "Digital Diva",       0,  8,  6, 100,  15,  65,  0,  60, 20 },
-    { "Synthetic Boy",      0, 12, -3,  90,  30,  40,  0,  55, 10 },
-    { "Androgynoid",        0, 10,  2, 100,  65,  30,  0,  45,  0 },
-    // MODERN
-    { "Crystal Voice",      0, 12,  2,  70, -55, 100,  0,  80, 15 },
-    { "Soft Vocaloid",      0, 40,  3,  40, -70,   0, 20,  20, 30 },
-    { "Hyper Vocaloid",     0,  0,  7, 100,  35,  90,  0,  60,  0 },
-    { "Future Diva",        0,  5,  5,  95, -20, 100,  0,  70, 50 },
-    { "Darkloid",           0, 15, -5,  90,  55,   0,  0,  35, 15 },
-    // EXPERIMENTAL
-    { "Robot Singer",       0,  0,  0, 100,  75,  40,  0,  40,  0 },
-    { "Vocal Synth",        0,  0,  1, 100, 100,  60,  0,   0,  0 },
-    { "Glitchloid",         0,  0,  9, 100, 100,  85,  0, 100,  0 },
-    { "Retro Synth Vocal",  0,  5, -2, 100, 100,   0,  0,   0,  0 },
-    { "Cyber Diva",         0,  3,  3, 100,  45, 100,  0,  85, 45 },
-    // MALE
-    { "Vocaloid Tenor",     0, 15, -1,  80,   0,  65,  5,  55, 20 },
-    { "Vocaloid Baritone",  0, 18, -4,  80,  15,  30,  5,  50, 15 },
-    { "Vocaloid Bass",      0, 22, -7,  80,   0,  10,  5,  45, 10 },
-    { "Male Idol",          0, 15, -2,  65, -40,  55, 10,  60, 30 },
-    { "Digital Prince",     0, 30, -2,  55, -35,  15, 20,  40, 40 },
-    // NEW VOICES        tr spd  fm  syn  tim  bri  hum con  vib | flex keep glide ten  bre  vibHz
-    { "Soft Breath Diva",   0, 20,  3,  70, -40,  30, 10,  45, 20,   0, 30,  60, -50, 25, 5.5f },
-    { "Bright Idol",        0,  5,  4,  90, -10,  85,  0,  60, 30,   0,  0,  40,  40,  0, 6.0f },
-    { "Deep Synth Male",    0, 10, -7,  90,  20,  15,  5,  45, 10,   0,  0,  80,  20,  0, 5.0f },
-    { "Androgyne Glide",    0,  8,  1,  95,  40,  40,  0,  45, 15,   0,  0, 140,   0, 10, 5.5f },
-    { "Natural Singer",     0, 35,  1,  55,   0,  30, 40,  70,  0,  35, 80,   0,   0,  0, 5.5f },
-};
-const char* presetIds[] = { "transpose", "speed", "formant", "synth", "timbre", "bright", "humanize", "consonant", "vibrato",
-                            "flex", "keepvib", "glide", "tension", "breath", "vibrate" };
+using loid::presets;
+using loid::presetIds;
 
 juce::AudioProcessorValueTreeState::ParameterLayout layout() {
     juce::AudioProcessorValueTreeState::ParameterLayout l;
@@ -55,8 +20,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout layout() {
     l.add(std::make_unique<juce::AudioParameterChoice>(juce::ParameterID { "scale", 1 }, "Scale",
           juce::StringArray { "CHROMATIC", "MAJOR", "MINOR", "MINOR PENT." }, 0));
     l.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { "hold", 1 }, "Hold", false));
-    knob("speed", "Retune", 0, 200, 15);
-    knob("formant", "Formant", -12, 12, 0);
+    knob("speed", "Retune", 0, 200, 12);
+    knob("formant", "Formant", -12, 12, 1);
     knob("vibrato", "Vibrato", 0, 100, 0);
     knob("humanize", "Humanize", 0, 100, 0);
     knob("transpose", "Pitch (semitones)", -24, 24, 0);
@@ -70,7 +35,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout layout() {
     // controles novos (versao 2); em 0 o som fica como antes
     knob("flex", "Flex Tune", 0, 100, 0, 2);
     knob("keepvib", "Keep Natural Vibrato", 0, 100, 0, 2);
-    knob("glide", "Portamento (ms)", 0, 300, 0, 2);
+    knob("glide", "Portamento (ms)", 0, 300, 50, 2);
     knob("tension", "Tension", -100, 100, 0, 2);
     knob("breath", "Breathiness", 0, 100, 0, 2);
     l.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID { "vibrate", 2 }, "Vibrato Speed (Hz)",
@@ -96,15 +61,27 @@ public:
     void updateMask() { mask = loid::makeMask((int)get("key"), (int)get("scale")); }
     float get(const char* id) const { return state.getRawParameterValue(id)->load(); }
 
-    void prepareToPlay(double sampleRate, int) override { engine.prepare(sampleRate); setLatencySamples(engine.latency()); }
+    void prepareToPlay(double sampleRate, int) override {
+        engine.prepare(sampleRate);
+        setLatencySamples(engine.latency());
+        for (auto& d : bypassDelay) d.assign((size_t)engine.latency(), 0.0f);
+        bypassPos = 0;
+    }
     void releaseResources() override {}
-    void reset() override { engine.reset(); }
+    void reset() override {
+        engine.reset();
+        for (auto& d : bypassDelay) std::fill(d.begin(), d.end(), 0.0f);
+    }
     bool isBusesLayoutSupported(const BusesLayout& b) const override {
         const auto out = b.getMainOutputChannelSet();
         return b.getMainInputChannelSet() == out
             && (out == juce::AudioChannelSet::mono() || out == juce::AudioChannelSet::stereo());
     }
-    void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override {
+    void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override { run(buffer, false); }
+    // desligado pelo host: sai a voz original, atrasada o mesmo tanto (a DAW compensa a latencia)
+    void processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override { run(buffer, true); }
+
+    void run(juce::AudioBuffer<float>& buffer, bool bypassed) {
         juce::ScopedNoDenormals noDenormals;
         auto& p = engine.p;
         p.key = (int)get("key"); p.scale = (int)get("scale"); p.mask = mask.load();
@@ -116,15 +93,23 @@ public:
         p.hold = get("hold") > 0.5f;
         p.flex = get("flex") / 100; p.keepVibrato = get("keepvib") / 100; p.glide = get("glide");
         p.tension = get("tension") / 100; p.breath = get("breath") / 100; p.vibRate = get("vibrate");
-        const int channels = buffer.getNumChannels();
+        const int channels = juce::jmin(2, buffer.getNumChannels());
+        const int latency = (int)bypassDelay[0].size();
         float peakIn = 0, peakOut = 0;
         for (int i = 0; i < buffer.getNumSamples(); ++i) {
             float mono = 0;
             for (int c = 0; c < channels; ++c) mono += buffer.getSample(c, i);
             mono /= (float)juce::jmax(1, channels);
-            const float out = engine.process(mono);
+            const float wet = engine.process(mono);
+            float out = wet;
+            for (int c = 0; c < channels; ++c) {
+                const float dry = latency > 0 ? bypassDelay[c][(size_t)bypassPos] : buffer.getSample(c, i);
+                if (latency > 0) bypassDelay[c][(size_t)bypassPos] = buffer.getSample(c, i);
+                out = bypassed ? dry : wet;
+                buffer.setSample(c, i, out);
+            }
+            if (latency > 0 && ++bypassPos >= latency) bypassPos = 0;
             peakIn = juce::jmax(peakIn, std::abs(mono)); peakOut = juce::jmax(peakOut, std::abs(out));
-            for (int c = 0; c < channels; ++c) buffer.setSample(c, i, out);
         }
         detHz = engine.detectedHz(); outHz = engine.outputHz(); noteNow = engine.targetNote();
         levelOut = peakOut; levelIn = peakIn;
@@ -164,7 +149,7 @@ public:
     const juce::String getName() const override { return "Loid-Tune"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
-    double getTailLengthSeconds() const override { return 0; }
+    double getTailLengthSeconds() const override { return 0.05; }
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
@@ -173,6 +158,8 @@ public:
     std::atomic<float> detHz { 0.0f }, outHz { 0.0f }, noteNow { -1.0f }, levelIn { 0.0f }, levelOut { 0.0f };
 private:
     loid::Engine engine;
+    std::vector<float> bypassDelay[2];
+    int bypassPos = 0;
     int program = 0;
 };
 
